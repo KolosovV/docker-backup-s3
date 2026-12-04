@@ -117,6 +117,7 @@ create_conf() {
         fi
     fi
     cp -f "$CONF_TEMPLATE" "$TARGET_DIR/backup.conf"
+    chmod 600 "$TARGET_DIR/backup.conf"   # before the keys go in
     log_ok "backup.conf created from $(basename "$CONF_TEMPLATE") (needs filling in)"
 }
 
@@ -705,8 +706,9 @@ if [[ "$NEED_FILL_CONF" == "true" ]]; then
 
     # ─── BACKUP_PREFIX ───
     ui_title "Prefix (folder) in the bucket"
-    ui_note "Useful if one bucket holds backups from several servers:"
-    ui_note "  backups/         — a common prefix (default)"
+    ui_note "If several servers write to one bucket, give EACH its own prefix: projects with the same name"
+    ui_note "would otherwise share one folder, and --purge-s3 deletes everything under the prefix."
+    ui_note "  backups/         — the default, for a bucket of this server alone"
     ui_note "  backups/srv1/    — a separate folder for this server"
     ui_note "  backups/$(uname -n)/  — split by hostname automatically"
     BACKUP_PREFIX_VAL=$(ask_value "  Prefix" "backups"); BACKUP_PREFIX_VAL="$(trim "$BACKUP_PREFIX_VAL")"
@@ -872,7 +874,8 @@ fi
 # Without questions (-y) existing scheduled runs are left alone: setup-cron.sh -y would replace them with
 # the default daily one, while the server may have its own schedule. To change it — run setup-cron.sh explicitly.
 _cron_exists="false"
-if crontab -l 2>/dev/null | grep -q "docker-backup\.sh" \
+if crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' \
+       | grep -qF -e "$TARGET_DIR/docker-backup.sh" -e "/docker-backup-s3/docker-backup.sh" \
    || systemctl is-enabled docker-backup.timer >/dev/null 2>&1; then
     _cron_exists="true"
 fi

@@ -221,7 +221,7 @@ menu_restore() {
         dir)
             dir="$(ui_input "Folder to restore the project into" "/tmp/restore-${proj}")" || return 0
             [[ -z "$dir" ]] && return 0
-            ui_note "Named volumes are restored under their real names — they overwrite the existing ones."
+            ui_note "A copy: volumes and bind mounts already on this host are not overwritten (the log lists them)."
             ui_yesno "Restore ${proj} from ${ts} into ${dir}, without starting?" n || return 0
             args+=(-d "$dir" --no-start) ;;
         volume)

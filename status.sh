@@ -333,6 +333,10 @@ if [[ "$S3_OK" == "true" && -n "$S3_LISTING" ]]; then
         OBJ_SIZE["$key"]="${size:-0}"
     done <<< "$S3_LISTING"
 
+    # Another server's projects under the same prefix are not rotated from here (once a run has listed its own)
+    if [[ -s "$(known_projects_file)" && -r "$(known_projects_file)" ]]; then
+        ROTATION_KNOWN_PROJECTS="$(cat "$(known_projects_file)")"
+    fi
     expired_count=0
     expired_size=0
     while IFS=$'\t' read -r decision key; do
@@ -359,7 +363,8 @@ fi
 echo "${C_BOLD}${C_CYAN}━━━ Scheduled runs ━━━${C_RESET}"
 
 # Cron
-CRON_LINE=$(crontab -l 2>/dev/null | grep -E "${SCRIPT_DIR}/docker-backup\.sh|/docker-backup\.sh" | head -1 || true)
+CRON_LINE=$(crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' \
+    | grep -F -e "${SCRIPT_DIR}/docker-backup.sh" -e "/docker-backup-s3/docker-backup.sh" | head -1 || true)
 
 if [[ -n "$CRON_LINE" ]]; then
     cron_schedule=$(echo "$CRON_LINE" | awk '{print $1, $2, $3, $4, $5}')

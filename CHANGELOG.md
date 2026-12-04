@@ -8,6 +8,55 @@ on update (a config change that `update.sh` can't do for you), **minor** — new
 
 The installed version: `docker-backup-s3 version` (or the `VERSION` file).
 
+## [2.4.0] — 2026-12-04
+
+Fixes of a full review of the scripts. Several of them change what you see after updating — read
+**On update** first. No setting has to be changed.
+
+### On update
+- **A run can now fail where it used to report success:** a database dump that did not happen, a
+  `pre-backup-hook.sh` that failed or was refused (not root's, writable by others), containers that did not start
+  again. The archive is still uploaded. A database that cannot be dumped on purpose: the label
+  `docker-backup-s3.skip=true` on its container, or `DB_DUMP_EXCLUDE_PROJECTS`.
+- **Folders that were silently left out are now backed up** (see the blacklist below): the first run may upload more.
+- **Copies of projects removed from the server before this version are no longer aged out.** The server now
+  keeps a list of what it has backed up (`/var/lib/docker-backup/known-projects`) and only ages out what is in it.
+  The log names what is left alone; `drop-project.sh NAME` deletes it.
+
+### Fixed
+- **`docker-restore.sh --dir` could overwrite the original.** With a folder next to it (`/opt/app-test` beside
+  `/opt/app`) the project folder was unpacked over the original and then renamed, and named volumes and bind mounts
+  were always written under their original names. Now `--dir` only creates: the folder is unpacked aside and moved
+  into place; volumes get the names the copy's compose file gives them; a volume or a bind mount already on the host
+  is left as it is and listed; the copy is started only if nothing of the original is on the host. `--dir` with
+  several projects is refused (it used to be ignored, restoring each in place), and so are `--dir` with
+  `--only-volume` and a `--dir` that contains the original folder.
+- **Restoring in place unpacks aside first:** a broken archive leaves the folder as it was. A broken bind-mount
+  archive no longer leaves its folder emptied.
+- **A failed database dump did not fail the run** if the project had another dump that worked, or at all in the run's
+  result: it was a warning, and rotation went on deleting old copies. Every dump that was due and did not happen now
+  marks the backup incomplete; the archive says what is missing, `verify-restore.sh` fails on it, `docker-restore.sh`
+  warns.
+- **Nothing old is deleted for a project that failed in the run.**
+- **`uninstall.sh --purge-s3 -y` deleted every backup without asking.** The two cannot be combined: deleting the
+  backups always takes typing `DELETE ALL BACKUPS`.
+- **Servers sharing one bucket and prefix deleted each other's old backups:** another server's projects looked like
+  removed ones. Rotation leaves alone what this server never backed up. Give each server its own `BACKUP_PREFIX`
+  all the same: projects with the same name share a folder.
+- **`BACKUP_MODE=stop` started containers that were stopped before the backup** (outside compose); `pause` unpaused
+  ones paused by hand. Only what the run stopped or paused is brought back.
+- **A signal while containers were being stopped left them stopped.**
+- **The default `BIND_BLACKLIST_REGEX` left out folders that only began like a system one** — `/devdata`,
+  `/development`, `/runner`, `/processed`. The earlier default written in your `backup.conf` is read as the new one,
+  with anything you appended to it; a value of your own is used as written.
+- **Of two folders with the same name found by scanning, the second was skipped without a word.** It is now named in
+  the log and in the notification.
+- Removing or replacing the schedule (`setup-cron.sh`, `uninstall.sh`) deleted any crontab line containing
+  `docker-backup.sh` (or `/docker-backup`), your own jobs too; and a `Docker backup` block without its end marker took
+  every line below it.
+- `verify-restore.sh` and `--contents` looked for dumps in `db-dumps` whatever `DB_DUMPS_DIR` said.
+- `install.sh` restricts a new `backup.conf` to root before the keys are written into it.
+
 ## [2.3.1] — 2026-11-21
 
 ### Fixed

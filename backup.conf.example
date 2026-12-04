@@ -292,7 +292,7 @@ PARALLEL_JOBS=2
 # the exclusion the backup packs it in full every time.
 #
 # Append your own heavy rebuildable data at the end with "|", e.g.: ...|\.sock$|^/srv/map-tiles
-BIND_BLACKLIST_REGEX='^/$|^/proc|^/sys|^/dev|^/var/run|^/run|^/var/lib/docker|^/lib/modules|^/etc/localtime|^/etc/timezone|\.sock$'
+BIND_BLACKLIST_REGEX='^/$|^/proc(/|$)|^/sys(/|$)|^/dev(/|$)|^/var/run(/|$)|^/run(/|$)|^/var/lib/docker(/|$)|^/lib/modules(/|$)|^/etc/localtime$|^/etc/timezone$|\.sock$'
 
 # --- Subfolders INSIDE a bind mount not to back up (space-separated, absolute paths) ---
 # The blacklist above only looks at the bind root. This is for when the bind is needed but part of it is not.

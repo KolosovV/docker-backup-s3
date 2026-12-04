@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/KolosovV/docker-backup-s3/actions/workflows/ci.yml"><img src="https://github.com/KolosovV/docker-backup-s3/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.3.1-2496ED" alt="version 2.3.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.4.0-2496ED" alt="version 2.4.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22C55E" alt="license MIT"></a>
   <img src="https://img.shields.io/badge/bash-4.4%2B-4EAA25?logo=gnubash&logoColor=white" alt="bash 4.4+">
   <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20x86__64%20%7C%20arm64-FCC624?logo=linux&logoColor=black" alt="Linux · x86_64 | arm64">
@@ -503,7 +503,7 @@ Everything else has sensible defaults.
 | `PARALLEL_JOBS` | `2` | volume backup parallelism |
 | `COMPRESS_LEVEL` | `6` | gzip level for every archive: 1 — fastest, 9 — smallest |
 | `MIN_FREE_SPACE_MB` | `1024` | minimum free space |
-| `BIND_BLACKLIST_REGEX` | `^/$\|^/proc\|...` | path blacklist |
+| `BIND_BLACKLIST_REGEX` | `^/$\|^/proc(/\|$)\|...` | path blacklist: system folders, sockets |
 | `BIND_EXCLUDE_PATHS` | empty | subfolders inside a bind not to back up (space-separated), e.g. `/srv/files/nobackup` |
 | `AUTO_DUMP_DATABASES` | `true` | database auto-dump |
 | `AUTO_DUMP_POSTGRES` | `true` | Postgres auto-dump |
@@ -546,6 +546,7 @@ Everything else has sensible defaults.
 | `WORK_DIR` | `/var/tmp/docker-backup` | temporary folder |
 | `LOG_FILE` | `/var/log/docker-backup.log` | log path |
 | `LAST_RUN_FILE` | `/var/lib/docker-backup/last-run.json` | the last run's result, for an external monitor |
+| `KNOWN_PROJECTS_FILE` | `/var/lib/docker-backup/known-projects` | the projects this server has backed up: only their copies age out once they are gone |
 | `LAST_VERIFY_FILE` | `/var/lib/docker-backup/last-verify.json` | the last whole restore check's result (`status.sh` shows it) |
 | `VERIFY_WAIT_MINUTES` | `180` | how long the restore check waits for a backup still running |
 
@@ -805,7 +806,9 @@ When a backup runs, for each project the script:
    nothing is deleted.
 
 When a dump fails, the log says why — the last lines of the tool's own error (`Access denied for user…`,
-`WRONGPASS…`, a timeout) — and the raw volume still goes into the archive.
+`WRONGPASS…`, a timeout). The raw volume still goes into the archive and the archive is uploaded, but **the run
+fails**: the project is reported as incomplete, none of its old copies are deleted, and `verify-restore.sh` fails on
+that backup. The same for a database container that is not running properly (paused, restarting).
 
 ### What ends up in S3
 
@@ -896,6 +899,8 @@ A hook runs as root, so it runs only if no one but root can change it: the hook 
 belong to root and not be writable by the group or others (`sudo chown root: <file> <folder>`,
 `sudo chmod go-w <file> <folder>`), and the hook must not be a symbolic link. Otherwise the log says why it was
 skipped: `SCAN_DIRS` includes `/home`, and any user could otherwise put a hook there that would run as root.
+
+A hook that fails (or is refused) marks the backup incomplete and fails the run, as a failed dump does.
 
 The hook runs **after** the auto-dump of the standard databases. Available variables:
 - `COMPOSE_PROJECT` — project name
@@ -1638,15 +1643,29 @@ sudo /opt/docker-backup-s3/docker-restore.sh \
     -y
 ```
 
-### A test in /tmp without starting
+### A copy in another folder
 
 ```bash
 sudo /opt/docker-backup-s3/docker-restore.sh \
+    -p myapp \
     --dir /tmp/test-restore \
     --no-start
 ```
 
-⚠️ Volumes are restored under their real names — they will overwrite the existing ones. For a fully isolated test use a separate server with a read-only S3 key, or `verify-restore.sh`.
+`--dir` naming another folder than the original **only creates** — next to a running original it is safe:
+
+- the project folder is restored into the given folder (if that folder exists, it is renamed to
+  `<folder>.before-restore-<time>` first);
+- named volumes get the names the copy's compose file gives them (asked of `docker compose config`, so `name:`,
+  `COMPOSE_PROJECT_NAME` and explicit volume names count);
+- a volume or a bind mount that **already exists** on the host is left as it is and listed at the end — take its
+  data with `--extract-to`, or restore the volume over it with `--only-volume`;
+- Docker images from the backup are not loaded while the original is on the host;
+- the copy is **started only if nothing of the original is on the host** (its folder, containers, volumes, bind
+  mounts) — moving to a new server works as before. Otherwise look through its compose file (names, absolute paths,
+  published ports) and start it yourself.
+
+One project at a time. To check that backups restore at all, `verify-restore.sh` needs no restore.
 
 ### Partial restore
 
@@ -1815,7 +1834,11 @@ KEEP_MIN_BACKUPS=3
 
 This many latest backups of each project are **never** deleted, regardless of age. Without it, this scenario plays out: a project is renamed or decommissioned, no new backups are written under the old name, the old ones quietly age — and on day 31 rotation deletes its entire history, which from the script's point of view is normal operation. The same happens if backups failed for longer than `RETENTION_DAYS`.
 
-In addition, rotation is **skipped entirely** if the run has not a single successful backup: since something system-wide is broken (S3, disk, docker), the old copies are all that's left.
+In addition, rotation is **skipped entirely** if the run has not a single successful backup: since something system-wide is broken (S3, disk, docker), the old copies are all that's left. And **nothing of a project that failed in the run is deleted**: its newest copies may be the incomplete ones.
+
+A project that is **gone from the server** has no floor: its copies age out by the retention scheme. Only what this server has backed up itself counts as gone (the list is `/var/lib/docker-backup/known-projects`, `KNOWN_PROJECTS_FILE`). Anything else under the prefix — another server's, or removed long ago — is left alone and named in the log; `drop-project.sh NAME` deletes it.
+
+> **Several servers, one bucket:** give each its own `BACKUP_PREFIX` (`backups/srv1`, `backups/srv2`). Projects with the same name would otherwise share one folder and rotate each other, and `uninstall.sh --purge-s3` deletes everything under the prefix.
 
 ### Retention scheme
 
@@ -1929,7 +1952,8 @@ sudo /opt/docker-backup-s3/uninstall.sh --purge-s3 --purge-logs
 
 - Shows what was found when it starts
 - Refuses while a backup is running (an active lock pid): nothing is removed, exit code 1
-- `--purge-s3` requires typing `DELETE ALL BACKUPS`
+- `--purge-s3` requires typing `DELETE ALL BACKUPS`; it cannot be combined with `-y`
+- Only crontab lines that run this installation are removed
 - `--dry-run` shows the plan without executing it
 
 ---

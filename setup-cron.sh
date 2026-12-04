@@ -143,7 +143,8 @@ declare -A VERIFY_PRESET_NAMES=(
 # Current status
 # ==============================================================================
 get_cron_line() {
-    crontab -l 2>/dev/null | grep -E "$BACKUP_SCRIPT|docker-backup\.sh" | head -1 || true
+    crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' \
+        | grep -F -e "$BACKUP_SCRIPT" -e "/docker-backup-s3/docker-backup.sh" | head -1 || true
 }
 
 # Ours only inside our block: a verify-restore.sh line of the admin's own (with --quick, say, as an older
@@ -224,9 +225,14 @@ fi
 # Through a variable with "|| true": when nothing else is left, grep -v exits 1, and under
 # pipefail + set -e that used to stop the script halfway.
 crontab_without_ours() {
-    local rest
-    rest="$(crontab -l 2>/dev/null | grep -vE "$BACKUP_SCRIPT|docker-backup\.sh" \
-        | sed '/^# === Docker backup ===/,/^# === \/Docker backup ===/d' || true)"
+    local tab rest
+    tab="$(crontab -l 2>/dev/null || true)"
+    # The block is cut only when it has its end marker: without one, everything below it would go too
+    if grep -q '^# === /Docker backup ===' <<< "$tab"; then
+        tab="$(sed '/^# === Docker backup ===/,/^# === \/Docker backup ===/d' <<< "$tab")"
+    fi
+    # Lines running our script — not any line with "docker-backup.sh" in it: the admin may have one of their own
+    rest="$(grep -v -F -e "$BACKUP_SCRIPT" -e "/docker-backup-s3/docker-backup.sh" <<< "$tab" || true)"
     printf '%s\n' "$rest"
 }
 
