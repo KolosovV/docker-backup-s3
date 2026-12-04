@@ -333,6 +333,27 @@ check "the volume is from the backup" test "$(cat "$F/v/app_pgdata/f")" == "volu
 check "the bind mount is from the backup" test "$(cat "$H/files/b")" == "bind in the backup"
 check "started under its own name" grep -q "^UP in $H/app as app" "$F/log"
 
+section "a project folder that cannot be renamed (something is mounted there) still gets the files"
+make_backup
+mkdir -p "$W/busy" "$H/app/lost+found"
+cat > "$W/busy/mv" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == -T && "$2" == "$DBT_BUSY" ]]; then echo "mv: cannot move '$2': Device or resource busy" >&2; exit 1; fi
+exec "$DBT_MV" "$@"
+EOF
+chmod +x "$W/busy/mv"
+inode="$(stat -c %i "$H/app")"
+real_mv="$(command -v mv)"   # before PATH has the stand-in
+PATH="$W/busy:$PATH" DBT_BUSY="$H/app" DBT_MV="$real_mv" restore -p app -t "$TS" -y; rc=$?
+check "exit 0 ($rc)" test "$rc" -eq 0
+check "the same folder" test "$(stat -c %i "$H/app")" == "$inode"
+check "with the files from the backup" test "$(cat "$H/app/data.txt")" == "from the backup"
+check "nothing of the newer state is mixed in" test ! -e "$H/app/new-file"
+check "the previous files are inside it, aside" test "$(cat "$H"/app/.before-restore-*/new-file)" == "only live"
+check "lost+found stays" test -d "$H/app/lost+found"
+check "no temporary folder is left" test -z "$(find "$H" -name '.docker-restore.*')"
+check "the volume came back too" test "$(cat "$F/v/app_pgdata/f")" == "volume in the backup"
+
 section "a broken bind archive leaves the folder as it is"
 make_backup
 a="$(find "$F/s3/b/backups/app" -name 'app__*.tar.gz')"

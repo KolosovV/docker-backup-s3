@@ -43,6 +43,9 @@ cleanup() {
     [[ -f "$PDIR/compose.yaml" ]] && docker compose -p "$PROJ" -f "$PDIR/compose.yaml" down -v --remove-orphans >/dev/null 2>&1
     docker rm -f "$S3C" "$RPG" "$RMY" "$RMO" "$RRE" >/dev/null 2>&1
     docker volume rm -f "${PROJ}_pgdata" "${PROJ}_appdata" >/dev/null 2>&1
+    docker volume rm -f "${PROJ}-copy_pgdata" "${PROJ}-copy_mdbdata" "${PROJ}-copy_appdata" \
+        "${PROJ}-mnt_pgdata" "${PROJ}-mnt_mdbdata" "${PROJ}-mnt_appdata" >/dev/null 2>&1
+    mountpoint -q "$IT/mnt/${PROJ}-mnt" 2>/dev/null && umount "$IT/mnt/${PROJ}-mnt"
     [[ -n "${HOOK_PID:-}" ]] && kill "$HOOK_PID" 2>/dev/null
     rm -rf "$IT"
 }
@@ -216,6 +219,37 @@ check "the secondary got nothing (disabled)" test -z "$(s3 s3 ls --recursive s3:
 check "webhook: backup done, worded right" grep -qE '^success\|backup done\|Saved 1 project in the primary storage \(127\.0\.0\.1:[0-9]+\)\. / [0-9.]+ [MG]B in ' <<< "$(hook_msgs)"
 check "the containers run again after the backup" test "$(docker ps -q --filter "label=com.docker.compose.project=$PROJ" --filter status=running | wc -l)" -eq 3
 check "no database dumps left on the server (DB_DUMPS_RETENTION_COUNT=0 by default)" test ! -e "$PDIR/db-dumps"
+
+step "Restore --dir next to the running project: a copy, the original is not touched"
+COPY="$IT/srv/${PROJ}-copy"
+if run copy docker-restore.sh -c "$CONF" -p "$PROJ" -t "$TS" -d "$COPY" -y; then ok "docker-restore.sh --dir exit 0"
+else bad "docker-restore.sh --dir failed"; show_tail copy; fi
+fingerprint > "$IT/after-copy.txt"
+check "the original's data is as before" cmp -s "$IT/before.txt" "$IT/after-copy.txt"
+check "nothing was renamed aside" test -z "$(find "$IT/srv" -maxdepth 1 -name '*.before-restore-*')"
+check "the copy holds the project's files" cmp -s "$PDIR/.env" "$COPY/.env"
+for v in pgdata mdbdata appdata; do
+    check "the volume $v under the copy's name" docker volume inspect "${PROJ}-copy_$v"
+done
+check "the bind folder outside the project is listed as not restored" grep -q "bind mount $EXT (already on this host)" "$IT/copy.out"
+check "the copy is not started" test -z "$(docker ps -aq --filter "label=com.docker.compose.project=${PROJ}-copy")"
+check "the original still runs" test "$(docker ps -q --filter "label=com.docker.compose.project=$PROJ" --filter status=running | wc -l)" -eq 3
+rm -rf "$COPY"; docker volume rm "${PROJ}-copy_pgdata" "${PROJ}-copy_mdbdata" "${PROJ}-copy_appdata" >/dev/null 2>&1
+
+step "Restore --dir onto a mounted file system: the folder stays, and gets the files"
+MNT="$IT/mnt/${PROJ}-mnt"; mkdir -p "$MNT"
+if mount -t tmpfs tmpfs "$MNT" 2>/dev/null; then
+    echo "was on the disk" > "$MNT/earlier.txt"
+    if run mounted docker-restore.sh -c "$CONF" -p "$PROJ" -t "$TS" -d "$MNT" --no-start -y; then ok "restore into a mount point exit 0"
+    else bad "restore into a mount point failed"; show_tail mounted; fi
+    check "still a mount point" mountpoint -q "$MNT"
+    check "the project's files are on it" cmp -s "$PDIR/.env" "$MNT/.env"
+    check "what it held is kept aside" bash -c 'grep -q "was on the disk" "$1"/.before-restore-*/earlier.txt' _ "$MNT"
+    umount "$MNT"
+    docker volume rm "${PROJ}-mnt_pgdata" "${PROJ}-mnt_mdbdata" "${PROJ}-mnt_appdata" >/dev/null 2>&1
+else
+    echo "  SKIP: cannot mount a tmpfs here"
+fi
 
 step "The plan shows the exclusion"
 run plan docker-backup.sh -c "$CONF" -p "$PROJ" --dry-run

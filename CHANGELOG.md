@@ -18,6 +18,7 @@ Fixes of a full review of the scripts. Several of them change what you see after
   `pre-backup-hook.sh` that failed or was refused (not root's, writable by others), containers that did not start
   again. The archive is still uploaded. A database that cannot be dumped on purpose: the label
   `docker-backup-s3.skip=true` on its container, or `DB_DUMP_EXCLUDE_PROJECTS`.
+- **A project that keeps failing keeps all its old copies** until it is fixed: its storage grows meanwhile.
 - **Folders that were silently left out are now backed up** (see the blacklist below): the first run may upload more.
 - **Copies of projects removed from the server before this version are no longer aged out.** The server now
   keeps a list of what it has backed up (`/var/lib/docker-backup/known-projects`) and only ages out what is in it.
