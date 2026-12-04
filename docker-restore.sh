@@ -48,7 +48,10 @@ Usage: $0 [options]
   -p, --project NAME      project name (several, comma-separated)
                           without -p — pick from a list, supports 1,3,5 / 1-7 / all
   -t, --timestamp TIME    backup timestamp (without -t — pick from a list for each project)
-  -d, --dir PATH          where to restore (single project only)
+  -d, --dir PATH          restore into another folder (single project only). Nothing that already exists
+                          outside PATH is overwritten: volumes get the names the copy's compose file gives
+                          them, a volume or bind mount already on this host is left as it is (and listed),
+                          and the copy is started only if nothing of the original is on this host
   -y, --yes               ask no questions
   -l, --list              show what is in S3, without restoring
       --no-start          restore, but do NOT run docker compose up
@@ -68,7 +71,7 @@ EXAMPLES:
   List everything:          $0 --list
   List a project's backups: $0 --list -p myapp
   No questions:             $0 -p myapp -t 2026-05-06_03-00-00 -y
-  Test in /tmp:             $0 -p myapp -d /tmp/test --no-start
+  A copy next to it:        $0 -p myapp -d /tmp/test --no-start
   From the secondary S3:    $0 --from secondary -p myapp
   From the tertiary S3:     $0 --from tertiary -p myapp
 
@@ -80,6 +83,14 @@ EOF
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
+
+if [[ -n "$RESTORE_DIR" ]]; then
+    [[ -z "$ONLY_VOLUME" ]] \
+        || { echo "❌ --only-volume restores a volume under its own name: --dir does not apply to it" >&2; exit 1; }
+    [[ "$RESTORE_DIR" == /* ]] || RESTORE_DIR="${PWD}/${RESTORE_DIR}"
+    while [[ "$RESTORE_DIR" == */ ]]; do RESTORE_DIR="${RESTORE_DIR%/}"; done
+    [[ -n "$RESTORE_DIR" ]] || { echo "❌ --dir / is not a folder to restore a project into" >&2; exit 1; }
+fi
 
 [[ -f "$CONFIG_FILE" ]] || { echo "❌ Config not found: $CONFIG_FILE" >&2; exit 1; }
 # shellcheck disable=SC1090
@@ -132,8 +143,6 @@ fi
 SRC_S3_PREP="$(s3_label "$SRC_ROLE" in)"     # "in primary S3"
 SRC_S3_GEN="$(s3_label "$SRC_ROLE" from)"    # "from primary S3"
 
-: "${BIND_BLACKLIST_REGEX:=^/$|^/proc|^/sys|^/dev|^/var/run|^/run|^/var/lib/docker|^/lib/modules|^/etc/localtime|^/etc/timezone|\.sock$}"
-
 # Modes that change nothing on the host
 READONLY_MODE="false"
 [[ "$CONTENTS_MODE" == "true" || -n "$EXTRACT_TO" ]] && READONLY_MODE="true"
@@ -181,6 +190,41 @@ bind_target_for() {
 }
 
 # ==============================================================================
+# A restore into another folder (-d): it only creates, it never overwrites
+# ==============================================================================
+# compose_file_in <dir> — the compose file's name in the folder; 1 if there is none
+compose_file_in() {
+    local f
+    for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+        [[ -f "$1/$f" ]] && { printf '%s' "$f"; return 0; }
+    done
+    return 1
+}
+
+# copy_compose_names <dir> <original project> — what compose will call the copy in <dir>: the first line is its
+# project name, then "<original volume><TAB><the copy's volume>" for every volume of the compose file. Asked of
+# compose itself, so name:, COMPOSE_PROJECT_NAME in .env, explicit and external volume names all count.
+# 1 if compose cannot read the file.
+copy_compose_names() {
+    local dir="$1" proj="$2" f orig copy
+    f="$(compose_file_in "$dir")" || return 1
+    orig="$(cd "$dir" && docker compose -p "$proj" -f "$f" config --format json 2>/dev/null)" || return 1
+    copy="$(cd "$dir" && docker compose -f "$f" config --format json 2>/dev/null)" || return 1
+    jq -rn --argjson a "$orig" --argjson b "$copy" \
+        '($b.name // ""), (($a.volumes // {}) | to_entries[] | "\(.value.name)\t\($b.volumes[.key].name // .value.name)")' \
+        2>/dev/null || return 1
+}
+
+# folder_is_free <path> — nothing there, or an empty folder: writing into it loses nothing
+folder_is_free() {
+    [[ ! -e "$1" && ! -L "$1" ]] && return 0
+    [[ -d "$1" && ! -L "$1" ]] || return 1
+    local inside
+    inside="$(ls -A "$1" 2>/dev/null)" || return 1
+    [[ -z "$inside" ]]
+}
+
+# ==============================================================================
 # What is inside an unpacked backup (--contents)
 # ==============================================================================
 show_backup_contents() {
@@ -221,7 +265,7 @@ show_backup_contents() {
         echo "${C_BOLD}🗄  Database dumps (inside project_dir.tar.gz):${C_RESET}"
         if [[ -f "$d/project_dir.tar.gz" ]]; then
             local dumps
-            dumps="$(tar tzf "$d/project_dir.tar.gz" 2>/dev/null | grep -E '/db-dumps/[^/]+$' | sort || true)"
+            dumps="$(tar tzf "$d/project_dir.tar.gz" 2>/dev/null | grep -F "/${DB_DUMPS_DIR:-db-dumps}/" | grep -v '/$' | sort || true)"
             if [[ -n "$dumps" ]]; then
                 while IFS= read -r line; do
                     [[ -z "$line" ]] && continue
@@ -509,8 +553,7 @@ fi
 log_ok "Projects selected: ${#SELECTED_PROJECTS[@]}  ($(join_list "${SELECTED_PROJECTS[@]}"))"
 
 if [[ ${#SELECTED_PROJECTS[@]} -gt 1 && -n "$RESTORE_DIR" ]]; then
-    log_warn "--dir is ignored with multi-select: each project is restored to its original path"
-    RESTORE_DIR=""
+    fail "--dir works with one project only (${#SELECTED_PROJECTS[@]} selected). Run it once per project, each with its own folder"
 fi
 
 # ==============================================================================
@@ -600,11 +643,17 @@ done
         echo "  Mode:    ${C_CYAN}volume '${ONLY_VOLUME}' only${C_RESET}"
     else
         echo "  Target:  ${RESTORE_DIR:-<original path from the metadata>}"
-        echo "  Start:   $([[ "$SKIP_START" == "true" ]] && echo "${C_YELLOW}NO${C_RESET}" || echo "${C_GREEN}YES (docker compose up -d)${C_RESET}")"
+        _start="${C_GREEN}YES (docker compose up -d)${C_RESET}"
+        [[ -n "$RESTORE_DIR" ]] && _start="${C_GREEN}only if nothing of the original is on this host${C_RESET}"
+        [[ "$SKIP_START" == "true" ]] && _start="${C_YELLOW}NO${C_RESET}"
+        echo "  Start:   ${_start}"
     fi
     echo "${C_BOLD}${C_BLUE}═══════════════════════════════════════════════════════════════${C_RESET}"
     if [[ "$READONLY_MODE" == "true" ]]; then
         echo "  ${C_GREEN}✓  Data on the host is not changed — read-only from S3${C_RESET}"
+    elif [[ -n "$RESTORE_DIR" ]]; then
+        echo "  ${C_GREEN}✓  Volumes and bind mounts already on this host are not overwritten${C_RESET}"
+        [[ -e "$RESTORE_DIR" ]] && echo "  ${C_YELLOW}⚠  $RESTORE_DIR exists: it is renamed to ${RESTORE_DIR}.before-restore-<time>${C_RESET}"
     else
         echo "  ${C_YELLOW}⚠  Existing data on the host may be overwritten!${C_RESET}"
     fi
@@ -772,9 +821,33 @@ restore_one_project() {
         log "  📋 Metadata:"
         sed 's/^/      /' "$META" >&2
         ORIGINAL_DIR="$(grep '^PROJECT_DIR=' "$META" | cut -d= -f2- || true)"
+        if grep -q '^MISSING=' "$META"; then
+            log_warn "  This backup is INCOMPLETE — what did not make it in: $(sed -n 's/^MISSING=//p' "$META" | tr '\n' ' ')"
+        fi
     fi
 
     local TARGET_DIR="${RESTORE_DIR:-$ORIGINAL_DIR}"
+
+    # -d naming another folder than the original: a copy. It only creates — a volume or a bind mount that is
+    # already on this host stays as it is, because it is the original's.
+    local ELSEWHERE=false
+    if [[ -n "$RESTORE_DIR" ]] && [[ -z "$ORIGINAL_DIR" || "$(realpath -m "$RESTORE_DIR")" != "$(realpath -m "$ORIGINAL_DIR")" ]]; then
+        ELSEWHERE=true
+        if [[ -n "$ORIGINAL_DIR" ]] && path_within "$(realpath -m "$ORIGINAL_DIR")" "$(realpath -m "$RESTORE_DIR")"; then
+            log_err "--dir $RESTORE_DIR contains the original folder $ORIGINAL_DIR: choose another folder"
+            return 1
+        fi
+    fi
+    local -a NOT_RESTORED=()
+    # Anything of the original on this host (folder, containers, volumes): then the copy is not started
+    local original_here=""
+    if $ELSEWHERE; then
+        [[ -n "$ORIGINAL_DIR" && -e "$ORIGINAL_DIR" ]] && original_here="the folder $ORIGINAL_DIR"
+        local their
+        their="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" \
+            || { log_err "docker does not answer"; return 1; }
+        [[ -n "$their" ]] && original_here="containers of the project $PROJECT"
+    fi
 
     # 8.1 — Project folder (left alone in --only-volume mode)
     if [[ -n "$ONLY_VOLUME" ]]; then
@@ -783,27 +856,40 @@ restore_one_project() {
         if [[ -n "$TARGET_DIR" ]]; then
             log "  📂 Restoring the project folder to: $TARGET_DIR"
             local parent_dir; parent_dir="$(dirname "$TARGET_DIR")"
-            mkdir -p "$parent_dir"
+            mkdir -p "$parent_dir" || { log_err "Cannot create $parent_dir"; return 1; }
 
             if [[ -e "$TARGET_DIR" && "$NON_INTERACTIVE" != "true" ]]; then
                 need_tty "confirm overwriting with -y"
                 read -rp "    Directory $TARGET_DIR exists. Overwrite? [y/yes]: " ow </dev/tty
                 is_yes "$ow" || { log "    Cancelled for $PROJECT"; return 1; }
             fi
-            if [[ -e "$TARGET_DIR" ]]; then
-                local backup_existing
+
+            # Unpacked aside first, then moved into place. Unpacking straight into the parent folder wrote over
+            # the original whenever --dir was its neighbour (the archive holds the folder under its own name),
+            # and a broken archive left the folder half-written.
+            local staging
+            staging="$(mktemp -d "${parent_dir}/.docker-restore.XXXXXX")" \
+                || { log_err "Cannot create a temporary folder in $parent_dir"; return 1; }
+            # shellcheck disable=SC2064
+            trap "rm -rf '$TMP_DIR' '$staging'" RETURN
+            tar xzf "${PROJ_BACKUP_DIR}/project_dir.tar.gz" -C "$staging" \
+                || { log_err "Could not unpack project_dir.tar.gz — $TARGET_DIR is untouched"; return 1; }
+            local -a unpacked=()
+            mapfile -t unpacked < <(find "$staging" -mindepth 1 -maxdepth 1)
+            (( ${#unpacked[@]} == 1 )) \
+                || { log_err "project_dir.tar.gz does not hold a single folder — $TARGET_DIR is untouched"; return 1; }
+
+            local backup_existing=""
+            if [[ -e "$TARGET_DIR" || -L "$TARGET_DIR" ]]; then
                 backup_existing="${TARGET_DIR}.before-restore-$(date +%s)"
                 log "    📦 Saving the current folder to: $backup_existing"
-                mv "$TARGET_DIR" "$backup_existing"
+                mv -T "$TARGET_DIR" "$backup_existing" \
+                    || { log_err "Cannot rename $TARGET_DIR (a mount point?) — it is untouched. Take the files from --extract-to"; return 1; }
             fi
-
-            tar xzf "${PROJ_BACKUP_DIR}/project_dir.tar.gz" -C "$parent_dir" \
-                || { log_err "Could not unpack project_dir.tar.gz"; return 1; }
-
-            local extracted_name
-            extracted_name="$(tar tzf "${PROJ_BACKUP_DIR}/project_dir.tar.gz" | head -1 | cut -d/ -f1)"
-            if [[ "$(basename "$TARGET_DIR")" != "$extracted_name" && -d "${parent_dir}/${extracted_name}" ]]; then
-                mv "${parent_dir}/${extracted_name}" "$TARGET_DIR"
+            if ! mv -T "${unpacked[0]}" "$TARGET_DIR"; then
+                log_err "Cannot move the unpacked folder to $TARGET_DIR"
+                [[ -n "$backup_existing" ]] && mv -T "$backup_existing" "$TARGET_DIR" && log "    The previous folder is back in place"
+                return 1
             fi
             log_ok "    Project folder restored"
         else
@@ -823,6 +909,25 @@ restore_one_project() {
     # Every part that did not come back counts: the project is then reported as failed and not started
     # (Postgres on an empty volume would quietly make a new empty database, and it would look fine).
     local part_errors=0
+    # In a copy: what compose will call the volumes there (see copy_compose_names)
+    local -A COPY_VOLUME=()
+    local copy_project="" names_known=true host_volumes=""
+    if [[ -d "${PROJ_BACKUP_DIR}/volumes" ]] && compgen -G "${PROJ_BACKUP_DIR}/volumes/volume_*.tar.gz" >/dev/null; then
+        # The list taken once, up front: if docker cannot give it, nothing is written into any volume
+        host_volumes="$(docker volume ls -q)" || { log_err "docker volume ls failed — volumes are not touched"; return 1; }
+        if $ELSEWHERE; then
+            local names o n
+            if names="$(copy_compose_names "$TARGET_DIR" "$PROJECT")"; then
+                copy_project="$(head -n1 <<< "$names")"
+                while IFS=$'\t' read -r o n; do
+                    [[ -n "$o" && -n "$n" ]] && COPY_VOLUME["$o"]="$n"
+                done < <(tail -n +2 <<< "$names")
+            else
+                names_known=false
+                log_warn "    docker compose cannot read the compose file in ${TARGET_DIR:-the copy}: volumes keep their original names"
+            fi
+        fi
+    fi
     if [[ -d "${PROJ_BACKUP_DIR}/volumes" ]]; then
         log "  💾 Restoring named volumes..."
         local restored_vols=0
@@ -832,7 +937,18 @@ restore_one_project() {
 
             [[ -n "$ONLY_VOLUME" && "$vol_name" != "$ONLY_VOLUME" ]] && continue
 
-            log "    💾 Volume: $vol_name"
+            local src_name="$vol_name"
+            if $ELSEWHERE; then
+                grep -qxF -- "$src_name" <<< "$host_volumes" && original_here="${original_here:-the volume $src_name}"
+                vol_name="${COPY_VOLUME[$src_name]:-$src_name}"
+                if grep -qxF -- "$vol_name" <<< "$host_volumes"; then
+                    log_warn "    💾 Volume $vol_name is already on this host — left as it is"
+                    NOT_RESTORED+=("volume ${src_name} (the volume ${vol_name} is already on this host)")
+                    continue
+                fi
+            fi
+
+            log "    💾 Volume: $vol_name$([[ "$vol_name" != "$src_name" ]] && echo " (from ${src_name})")"
 
             local vol_users
             vol_users="$(docker ps -q --filter "volume=${vol_name}" 2>/dev/null | wc -l)"
@@ -866,7 +982,11 @@ restore_one_project() {
             fi
 
             # 3) The data is verified — replace the working volume's contents
-            docker volume create "$vol_name" >/dev/null
+            if ! docker volume create "$vol_name" >/dev/null; then
+                log_err "      Could not create the volume $vol_name — the unpacked backup is kept in volume ${tmp_vol}"
+                part_errors=$((part_errors + 1))
+                continue
+            fi
             if docker run --rm \
                     -v "${tmp_vol}:/from:ro" \
                     -v "${vol_name}:/to" \
@@ -912,7 +1032,6 @@ restore_one_project() {
                     continue
                 fi
                 # Inside the project folder — restored with project_dir.tar.gz above
-                path_within "$src" "${TARGET_DIR:-}" && continue
                 path_within "$src" "${ORIGINAL_DIR:-}" && continue
 
                 local safe_name; safe_name="$(echo "$src" | sed 's|/|_|g; s|^_||')"
@@ -921,6 +1040,8 @@ restore_one_project() {
             done < <(jq -r '.[0].Mounts[]? | select(.Type=="bind") | .Source' "$ifile" 2>/dev/null || true)
         done
 
+        local -a restored_binds=()
+        local r inside
         for bind_archive in "${PROJ_BACKUP_DIR}/binds/"bind_*.tar.gz; do
             [[ -f "$bind_archive" ]] || continue
             local archive_basename; archive_basename="$(basename "$bind_archive" .tar.gz)"
@@ -931,16 +1052,41 @@ restore_one_project() {
                 continue
             fi
             log "    📁 Bind: $target_path"
-            mkdir -p "$(dirname "$target_path")"
-            if [[ -e "$target_path" && "$NON_INTERACTIVE" != "true" ]]; then
+            # Readable first: the folder is emptied before unpacking, and a broken archive used to leave it empty
+            if ! tar tzf "$bind_archive" >/dev/null 2>&1; then
+                log_err "      The archive of $target_path is corrupted — skipping, current data untouched"
+                part_errors=$((part_errors + 1))
+                continue
+            fi
+            if $ELSEWHERE; then
+                inside=false
+                for r in ${restored_binds[@]+"${restored_binds[@]}"}; do
+                    path_within "$target_path" "$r" && inside=true
+                done
+                if ! $inside && ! folder_is_free "$target_path"; then
+                    log_warn "      Already on this host — left as it is"
+                    original_here="${original_here:-the folder $target_path}"
+                    NOT_RESTORED+=("bind mount ${target_path} (already on this host)")
+                    continue
+                fi
+            fi
+            mkdir -p "$(dirname "$target_path")" \
+                || { log_err "      Cannot create $(dirname "$target_path")"; part_errors=$((part_errors + 1)); continue; }
+            if [[ -e "$target_path" && "$NON_INTERACTIVE" != "true" ]] && ! $ELSEWHERE; then
                 need_tty "confirm overwriting with -y"
                 read -rp "      $target_path exists. Overwrite? [y/yes]: " ow </dev/tty
                 if ! is_yes "$ow"; then
                     log "      Skipped"; continue
                 fi
             fi
-            [[ -e "$target_path" ]] && clear_bind_target "$target_path"
-            if ! tar xzf "$bind_archive" -C "$(dirname "$target_path")"; then
+            if [[ -e "$target_path" ]] && ! $ELSEWHERE && ! clear_bind_target "$target_path"; then
+                log_err "      Could not empty $target_path — not unpacking over it"
+                part_errors=$((part_errors + 1))
+                continue
+            fi
+            if tar xzf "$bind_archive" -C "$(dirname "$target_path")"; then
+                restored_binds+=("$target_path")
+            else
                 log_err "      Error unpacking $archive_basename"
                 part_errors=$((part_errors + 1))
             fi
@@ -948,7 +1094,10 @@ restore_one_project() {
     fi
 
     # 8.4 — Images
-    if [[ -z "$ONLY_VOLUME" ]] && [[ -d "${PROJ_BACKUP_DIR}/images" ]]; then
+    if [[ -d "${PROJ_BACKUP_DIR}/images" ]] && $ELSEWHERE && [[ -n "$original_here" ]]; then
+        # docker load moves tags: the original would come up on the backup's images next time
+        log_warn "  🐳 Images are not loaded: the original is on this host and its image tags would move"
+    elif [[ -z "$ONLY_VOLUME" ]] && [[ -d "${PROJ_BACKUP_DIR}/images" ]]; then
         log "  🐳 Loading Docker images..."
         for img_file in "${PROJ_BACKUP_DIR}/images/"*.tar.gz; do
             [[ -f "$img_file" ]] || continue
@@ -963,30 +1112,54 @@ restore_one_project() {
         return 1
     fi
 
+    if (( ${#NOT_RESTORED[@]} > 0 )); then
+        log_warn "  Not restored, because it exists on this host (--dir never overwrites):"
+        local item
+        for item in "${NOT_RESTORED[@]}"; do log_warn "    • $item"; done
+        log "    To get that data: --extract-to DIR. To restore a volume over the existing one: --only-volume NAME"
+    fi
+
     # 8.5 — Start
     if [[ -z "$ONLY_VOLUME" && "$SKIP_START" != "true" && -n "$TARGET_DIR" && -d "$TARGET_DIR" ]]; then
         local compose_file=""
-        for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
-            [[ -f "${TARGET_DIR}/${f}" ]] && { compose_file="$f"; break; }
-        done
-        if [[ -n "$compose_file" ]]; then
+        compose_file="$(compose_file_in "$TARGET_DIR")" || compose_file=""
+        # A copy next to its original is never started by itself: with a pinned project name, a volume or a
+        # path written out in the compose file, "up" would act on the original or on its data
+        local why_not=""
+        if $ELSEWHERE; then
+            if [[ -n "$copy_project" && "$copy_project" != "$PROJECT" ]]; then
+                local other
+                other="$(docker ps -aq --filter "label=com.docker.compose.project=$copy_project")" || other="?"
+                [[ -n "$other" ]] && why_not="this host already has containers of a project named $copy_project"
+            fi
+            [[ -n "$original_here" ]] && why_not="the original is on this host (${original_here})"
+            $names_known || why_not="docker compose cannot read the compose file, so the volume names are not certain"
+            (( ${#NOT_RESTORED[@]} == 0 )) || why_not="${why_not:-not everything was restored}"
+        fi
+        if [[ -z "$compose_file" ]]; then
+            log_warn "No compose file found in $TARGET_DIR — start skipped"
+        elif [[ -n "$why_not" ]]; then
+            log_warn "  The copy is NOT started: $why_not"
+            log "    Look through ${TARGET_DIR}/${compose_file} (name:, volume names, absolute paths, ports), then:"
+            log "    cd $(printf '%q' "$TARGET_DIR") && docker compose -f ${compose_file} up -d"
+        else
             # -f: the file found above, whatever its name. -p in place: the project keeps
             # its own name (and so its restored volumes, PROJECT_*) even if it was not named after its folder.
             local -a up_args=(-f "$compose_file")
-            [[ -z "$RESTORE_DIR" ]] && up_args=(-p "$PROJECT" "${up_args[@]}")
+            $ELSEWHERE || up_args=(-p "$PROJECT" "${up_args[@]}")
             log "  🚀 Starting: cd $TARGET_DIR && docker compose$(printf ' %q' "${up_args[@]}") up -d"
             local up_rc=0
             (cd "$TARGET_DIR" && docker_compose "${up_args[@]}" up -d) || up_rc=$?
             echo >&2
             log "  📊 Status of the project's containers:"
-            docker ps -a --filter "label=com.docker.compose.project=$PROJECT" \
+            local shown="$PROJECT"
+            $ELSEWHERE && shown="${copy_project:-$PROJECT}"
+            docker ps -a --filter "label=com.docker.compose.project=$shown" \
                 --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' >&2
             if (( up_rc != 0 )); then
                 log_err "$PROJECT: the data is restored, but docker compose up failed (exit ${up_rc})"
                 return 1
             fi
-        else
-            log_warn "No compose file found in $TARGET_DIR — start skipped"
         fi
     fi
 

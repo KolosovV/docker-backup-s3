@@ -100,6 +100,21 @@ log_done()  { echo "${C_DIM}[$(_ts)]${C_RESET} ${C_GREEN}${C_BOLD}✅ $*${C_RESE
 
 fail() { log_err "$*"; exit 1; }
 
+# Bind mounts that are never backed up. Every folder name ends at "/" or at the end of the path: the earlier
+# default ("^/dev|^/run|^/proc…") also left out /devdata, /runner or /processed without a word about why.
+BIND_BLACKLIST_DEFAULT='^/$|^/proc(/|$)|^/sys(/|$)|^/dev(/|$)|^/var/run(/|$)|^/run(/|$)|^/var/lib/docker(/|$)|^/lib/modules(/|$)|^/etc/localtime$|^/etc/timezone$|\.sock$'
+_BIND_BLACKLIST_OLD='^/$|^/proc|^/sys|^/dev|^/var/run|^/run|^/var/lib/docker|^/lib/modules|^/etc/localtime|^/etc/timezone|\.sock$'
+# Installations keep the earlier default written out in backup.conf (from the template), sometimes with
+# patterns of their own appended: that part is read as the current default, the appended part stays.
+# shellcheck disable=SC2034 # docker-backup.sh says it in the log
+BIND_BLACKLIST_UPDATED=false
+if [[ "${BIND_BLACKLIST_REGEX:-}" == "$_BIND_BLACKLIST_OLD" || "${BIND_BLACKLIST_REGEX:-}" == "$_BIND_BLACKLIST_OLD|"* ]]; then
+    BIND_BLACKLIST_REGEX="${BIND_BLACKLIST_DEFAULT}${BIND_BLACKLIST_REGEX#"$_BIND_BLACKLIST_OLD"}"
+    # shellcheck disable=SC2034
+    BIND_BLACKLIST_UPDATED=true
+fi
+: "${BIND_BLACKLIST_REGEX:=$BIND_BLACKLIST_DEFAULT}"
+
 # ==============================================================================
 # SPLITTING STRINGS INTO WORDS
 # The scripts run with IFS=$'\n\t' (no space), so a plain "for x in $var"
@@ -1677,7 +1692,9 @@ dump_mongo() {
 }
 
 # --- Main auto-dump function ---
-# usage: auto_dump_databases <project_name> <project_dir> <timestamp>
+# usage: auto_dump_databases <project_name> <project_dir> <timestamp> [fail_marker]
+# Every dump that was due and did not happen is written to fail_marker ("fail:db_dump:<container>"): the project
+# is then reported as incomplete, even if its other databases were dumped.
 # Returns 0 if at least one dump succeeded (or there are no databases at all), 1 if there are databases but every dump failed
 #
 # Dumps are all of the database's data in plain form, lying in the project folder on the host.
@@ -1696,12 +1713,24 @@ db_dump_skipped() {
     [[ "$(docker inspect --format '{{ index .Config.Labels "docker-backup-s3.skip" }}' "$1" 2>/dev/null)" == "true" ]]
 }
 
+# _db_mark_failed <fail_marker> <container> — note a dump that did not happen
+_db_mark_failed() {
+    [[ -n "$1" ]] || return 0
+    local n
+    n="$(docker inspect --format '{{.Name}}' "$2" 2>/dev/null | sed 's|^/||')" || n=""
+    echo "fail:db_dump:${n:-$2}" >> "$1"
+}
+
 _auto_dump_databases_impl() {
-    local project="$1" project_dir="$2" timestamp="$3"
+    local project="$1" project_dir="$2" timestamp="$3" marker="${4:-}"
 
     # Get all running containers of the project
     local containers
-    containers=$(docker ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null || true)
+    if ! containers=$(docker ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null); then
+        log_warn "  docker ps failed — the databases of $project were not looked for"
+        [[ -n "$marker" ]] && echo "fail:db_dump:$project (docker ps failed)" >> "$marker"
+        return 1
+    fi
     [[ -z "$containers" ]] && return 0
 
     local found_any=false
@@ -1724,7 +1753,9 @@ _auto_dump_databases_impl() {
         local state
         state=$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null || echo "")
         if [[ "$state" != "running" ]]; then
-            log_warn "  Container $cid ($db_type) is not running (state=$state) — skipping dump"
+            log_warn "  Container $cid ($db_type) is not running (state=$state) — no dump"
+            found_any=true; fail_count=$((fail_count + 1))
+            _db_mark_failed "$marker" "$cid"
             continue
         fi
 
@@ -1747,7 +1778,7 @@ _auto_dump_databases_impl() {
         case "$rc" in
             0) found_any=true; success_count=$((success_count + 1)) ;;
             3) ;;
-            *) found_any=true; fail_count=$((fail_count + 1)) ;;
+            *) found_any=true; fail_count=$((fail_count + 1)); _db_mark_failed "$marker" "$cid" ;;
         esac
     done <<< "$containers"
 
@@ -2165,6 +2196,18 @@ backup_epoch_from_key() {
 #   3. GFS_ENABLED=false → keep everything younger than RETENTION_DAYS.
 #      RETENTION_DAYS=0 means "rotation off", nothing is deleted.
 # ==============================================================================
+# known_projects_file — the projects this server has ever backed up, one per line. Rotation ages out the copies
+# of a project that is gone only if it is listed here.
+known_projects_file() { printf '%s' "${KNOWN_PROJECTS_FILE:-/var/lib/docker-backup/known-projects}"; }
+
+# known_projects_add <names, one per line> — merge them into the file
+known_projects_add() {
+    local f; f="$(known_projects_file)"
+    mkdir -p "$(dirname "$f")" 2>/dev/null || return 1
+    { cat "$f" 2>/dev/null; printf '%s\n' "$1"; } | grep -v '^$' | sort -u > "${f}.tmp" || return 1
+    mv "${f}.tmp" "$f"
+}
+
 plan_rotation() {
     local retention="${RETENTION_DAYS:-30}"
     local keep_min="${KEEP_MIN_BACKUPS:-3}"
@@ -2212,9 +2255,20 @@ plan_rotation() {
         # A project that no longer exists on the server has nothing to protect: its copies age out by the
         # common retention, otherwise the last three would lie there forever — against the retention policy.
         # docker-backup.sh provides the list of live ones (ROTATION_LIVE_PROJECTS, one per line); unset — floor for all.
-        local proj_keep="$keep_min"
-        if [[ -n "${ROTATION_LIVE_PROJECTS+x}" ]] && ! grep -qxF -- "$proj" <<< "$ROTATION_LIVE_PROJECTS"; then
-            proj_keep=0
+        local proj_keep="$keep_min" hands_off=false
+        local live=false
+        if [[ -n "${ROTATION_LIVE_PROJECTS+x}" ]]; then
+            if grep -qxF -- "$proj" <<< "$ROTATION_LIVE_PROJECTS"; then live=true; else proj_keep=0; fi
+        fi
+        # Not here now, and never backed up by this server: with a prefix shared by several servers it is
+        # another server's project, and aging it out would delete that server's backups
+        if ! $live && [[ -n "${ROTATION_KNOWN_PROJECTS+x}" ]] && ! grep -qxF -- "$proj" <<< "$ROTATION_KNOWN_PROJECTS"; then
+            hands_off=true
+        fi
+        # Failed in this run: nothing of it is deleted. Its newest copies may be the incomplete ones, and they
+        # would push the last good ones past the floor
+        if [[ -n "${ROTATION_HELD_PROJECTS:-}" ]] && grep -qxF -- "$proj" <<< "$ROTATION_HELD_PROJECTS"; then
+            hands_off=true
         fi
         # The project's timestamps from newest to oldest
         local -a groups=()
@@ -2269,7 +2323,9 @@ plan_rotation() {
                 fi
             fi
 
-            if (( i < proj_keep )); then
+            if $hands_off; then
+                decision="KEEP"
+            elif (( i < proj_keep )); then
                 decision="KEEP"     # floor — overrides any age limits
             elif [[ "$gfs" == "true" ]]; then
                 [[ "$keep_by_gfs" == "true" ]] && decision="KEEP"

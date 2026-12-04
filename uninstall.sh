@@ -54,8 +54,8 @@ Removes docker-backup-s3.
   -y, --yes            no confirmations (remove everything except logs and S3)
   -n, --dry-run        show what would be removed, do nothing
       --purge-logs     also remove /var/log/docker-backup*.log
-      --purge-s3       ⚠️  DELETE ALL BACKUPS IN S3 — primary + every copy
-                       (requires explicit confirmation)
+      --purge-s3       ⚠️  DELETE ALL BACKUPS IN S3 — primary + every copy: everything under
+                       BACKUP_PREFIX. Asks to type DELETE ALL BACKUPS; not possible together with -y
   -h, --help           this help
 
 NOT REMOVED automatically:
@@ -77,6 +77,15 @@ EOF
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
+
+# Deleting every backup takes a typed phrase, so there is no unattended way to it: -y used to skip the question
+# and wipe every storage. Refused before anything is removed.
+if [[ "$PURGE_S3" == "true" && "$NON_INTERACTIVE" == "true" && "$DRY_RUN" != "true" ]]; then
+    echo "❌ --purge-s3 deletes every backup in every storage and asks you to confirm it by typing: run it without -y" >&2
+    echo "   Nothing was removed." >&2
+    exit 1
+fi
+PURGE_CONFIRMED="false"
 
 # --- Root check ---
 if [[ "$EUID" -ne 0 && "$DRY_RUN" != "true" ]]; then
@@ -177,10 +186,27 @@ else
     log_skip "Directory $TARGET_DIR not found"
 fi
 
+# Our lines of the crontab: the ones that run something of this installation. Not every line that merely has
+# "docker-backup" in it — a script of the admin's own may be called that too.
+cron_our_lines() {
+    crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' \
+        | grep -F -e "${TARGET_DIR%/}/" -e "/docker-backup-s3/docker-backup.sh" -e "/usr/local/bin/docker-backup-s3" || true
+}
+# The crontab without our block and our lines. The block is cut only when it has its end marker: without one,
+# everything below it would go too.
+cron_without_ours() {
+    local tab
+    tab="$(crontab -l 2>/dev/null || true)"
+    if grep -q '^# === /Docker backup ===' <<< "$tab"; then
+        tab="$(sed '/^# === Docker backup ===/,/^# === \/Docker backup ===/d' <<< "$tab")"
+    fi
+    grep -v -F -e "${TARGET_DIR%/}/" -e "/docker-backup-s3/docker-backup.sh" -e "/usr/local/bin/docker-backup-s3" <<< "$tab" || true
+}
+
 # Cron
-if crontab -l 2>/dev/null | grep -qE 'docker-backup\.sh|/docker-backup'; then
+if [[ -n "$(cron_our_lines)" ]] || crontab -l 2>/dev/null | grep -q '^# === Docker backup ==='; then
     FOUND_CRON="true"
-    cron_line=$(crontab -l 2>/dev/null | grep -E 'docker-backup\.sh|/docker-backup' | head -1)
+    cron_line="$(cron_our_lines | head -1)"
     log_ok "Cron job: $cron_line"
 else
     log_skip "No cron job found"
@@ -376,12 +402,13 @@ if [[ "$DRY_RUN" != "true" ]]; then
         fi
         echo "${C_RED}This cannot be undone. S3 usually has no recycle bin.${C_RESET}"
         echo
-        if [[ "$NON_INTERACTIVE" != "true" ]]; then
-            read -rp "Type 'DELETE ALL BACKUPS' to confirm: " confirm </dev/tty
-            if [[ "$confirm" != "DELETE ALL BACKUPS" ]]; then
-                log "No confirmation received — S3 is left alone"
-                PURGE_S3="false"
-            fi
+        confirm=""
+        read -rp "Type 'DELETE ALL BACKUPS' to confirm: " confirm </dev/tty || true
+        if [[ "$confirm" == "DELETE ALL BACKUPS" ]]; then
+            PURGE_CONFIRMED="true"
+        else
+            log "No confirmation received — S3 is left alone"
+            PURGE_S3="false"
         fi
     fi
 fi
@@ -394,10 +421,8 @@ if [[ "$FOUND_CRON" == "true" ]]; then
     if [[ "$DRY_RUN" == "true" ]]; then
         log_dry "crontab without the docker-backup-s3 lines"
     else
-        # Remove the lines + our markers (if it was installed via setup-cron.sh). Through a variable
-        # with "|| true": when nothing else is left, grep -v exits 1 and the pipe would report a failure.
-        cron_rest="$(crontab -l 2>/dev/null | grep -vE 'docker-backup\.sh|/docker-backup' \
-            | sed '/^# === Docker backup ===/,/^# === \/Docker backup ===/d' || true)"
+        # Our block (if it was installed via setup-cron.sh) and our lines; the rest stays
+        cron_rest="$(cron_without_ours)"
         if printf '%s\n' "$cron_rest" | crontab - 2>/dev/null; then
             log_ok "Cron job removed"
         else
@@ -474,7 +499,9 @@ if [[ "$PURGE_S3" == "true" && -f "$TARGET_DIR/backup.conf" ]]; then
     # shellcheck disable=SC2218
     log_step "${C_RED}${C_BOLD}Deleting backups in S3${C_RESET}"
 
-    if [[ "$DRY_RUN" == "true" ]]; then
+    if [[ "$DRY_RUN" != "true" && "$PURGE_CONFIRMED" != "true" ]]; then
+        log_warn "No confirmation — S3 is left alone"
+    elif [[ "$DRY_RUN" == "true" ]]; then
         log_dry "aws s3 rm s3://${PRIMARY_S3_BUCKET}/${BACKUP_PREFIX}/ --recursive  ($(_store_name primary))"
         for _role in ${COPY_ROLES[@]+"${COPY_ROLES[@]}"}; do
             log_dry "aws --endpoint-url $(_store_var "$_role" ENDPOINT) s3 rm s3://$(_store_var "$_role" BUCKET)/${BACKUP_PREFIX}/ --recursive  ($(_store_name "$_role"))"

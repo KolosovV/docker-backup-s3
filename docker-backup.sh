@@ -110,6 +110,7 @@ while IFS=$'\t' read -r _dup _ll _lv _el _ev _lost; do
     log_warn "$_dup: your ${_ev} (line ${_el} of $CONFIG_FILE) is overridden by the default ${_lv} further down (line ${_ll})"
     CONF_WARNINGS+="${CONF_WARNINGS:+$'\n'}⚠️ <code>$(html_esc "$_dup")</code>: your <code>$(html_esc "$_ev")</code> (line ${_el} of backup.conf) is overridden by the default <code>$(html_esc "$_lv")</code> further down (line ${_ll}), so the default is used."
 done < <(conf_duplicates "$CONFIG_FILE" "${SCRIPT_DIR}/backup.conf.example")
+$BIND_BLACKLIST_UPDATED && log_info "BIND_BLACKLIST_REGEX in backup.conf holds the earlier default: read as the current one (a folder name now ends at \"/\", so /devdata or /runner are backed up)"
 { notify_any || [[ -n "${HEARTBEAT_URL:-}" ]]; } && require_cmd curl
 
 # --- Emergency exit ---
@@ -133,8 +134,9 @@ _resume_paused_project() {
 # like a hanging one. A failed pre-start check (space, S3 access) reports on its own; a signal during the
 # checks does not, so a signal is reported at any stage.
 _on_exit() {
-    # No death by SIGPIPE while cleaning up, and stderr back on the log pipe — before writing anything
-    trap '' PIPE
+    # No death by SIGPIPE while cleaning up, and stderr back on the log pipe — before writing anything.
+    # A second Ctrl+C must not cut off the bringing back of the containers
+    trap '' PIPE INT TERM HUP
     [[ -n "${LOG_FD:-}" ]] && exec 2>&"$LOG_FD"
     _resume_paused_project
     # A remote database's client container, if the run broke off during its dump
@@ -182,7 +184,7 @@ _on_signal() {
     INTERRUPT_SIGNAL="$1"   # _on_exit (the EXIT trap) logs it and sends the notification
     # The signal may have come while stderr went into one command's own filter, which Ctrl+C just killed:
     # the next write there would kill the script by SIGPIPE (bash 5.3 does) before the EXIT trap ever runs
-    trap '' PIPE
+    trap '' PIPE INT TERM HUP
     [[ -n "${LOG_FD:-}" ]] && exec 2>&"$LOG_FD"
     _resume_paused_project
     release_lock
@@ -204,8 +206,7 @@ fi
 # --- AWS CLI ---
 _aws_setup primary
 
-# --- Default bind-mount blacklist ---
-: "${BIND_BLACKLIST_REGEX:=^/$|^/proc|^/sys|^/dev|^/var/run|^/run|^/var/lib/docker|^/lib/modules|^/etc/localtime|^/etc/timezone|\.sock$}"
+# --- Bind-mount blacklist: the default and the reading of the earlier one are in lib.sh ---
 # --- Subfolders inside a bind mount NOT to back up (the bind itself is backed up) ---
 : "${BIND_EXCLUDE_PATHS:=}"
 
@@ -303,6 +304,7 @@ while IFS=$'\t' read -r project workdir; do
 done < <(docker ps -a --format '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
 
 # 1b) By scanning directories
+declare -A SAME_NAME=()   # folder not backed up → the project name another folder already has
 if [[ -n "${SCAN_DIRS:-}" ]]; then
     # split_words, not "for dir in $SCAN_DIRS": IFS=$'\n\t' has no space,
     # so the string "/opt /home /root /srv" would arrive as a single "directory"
@@ -325,13 +327,26 @@ if [[ -n "${SCAN_DIRS:-}" ]]; then
                 fi
             done
             $known_dir && continue
+            # A folder docker-restore.sh is unpacking into (or left behind when it was killed)
+            [[ "$project_dir" == */.docker-restore.* ]] && continue
             if [[ -z "${PROJECTS[$project_name]:-}" ]]; then
                 PROJECTS["$project_name"]="$project_dir"
                 log_ok "Found by scanning: $project_name -> $project_dir"
+            else
+                SAME_NAME["$(realpath -m "$project_dir")"]="$project_name"
             fi
         done < <(find "$dir" -maxdepth 4 \( -name 'docker-compose.yml' -o -name 'docker-compose.yaml' -o -name 'compose.yml' -o -name 'compose.yaml' \) -print0 2>/dev/null)
     done
 fi
+
+# Two folders cannot be one project in the storage. Said out loud, in the notification too: the second one used
+# to be left out without a word.
+for _d in "${!SAME_NAME[@]}"; do
+    _n="${SAME_NAME[$_d]}"
+    in_project_list "$_n" "${EXCLUDE_PROJECTS:-}" && continue
+    log_warn "NOT backed up: ${_d} — the name ${_n} is taken by ${PROJECTS[$_n]}. Rename one folder, or set another COMPOSE_PROJECT_NAME and start it"
+    CONF_WARNINGS+="${CONF_WARNINGS:+$'\n'}⚠️ <b>Not backed up:</b> <code>$(html_esc "$_d")</code> — the project name <code>$(html_esc "$_n")</code> is taken by <code>$(html_esc "${PROJECTS[$_n]}")</code>."
+done
 
 # 1c) Standalone containers (BACKUP_STANDALONE=false — none; the label docker-backup-s3.skip=true — not this one)
 STANDALONE_CONTAINERS=()
@@ -634,45 +649,69 @@ done
 # ==============================================================================
 # 2. PAUSE/RESUME FUNCTIONS
 # ==============================================================================
+# STOPPED_CONTAINERS — the containers this run stopped or paused, and exactly these are brought back: one that
+# was already stopped (or paused) before the backup stays as it was. The list is filled in BEFORE docker is asked:
+# a signal during a slow "docker stop" used to find it empty and leave the containers down.
+STOPPED_CONTAINERS=""
+STOP_IN_FLIGHT=false
+
+# quiesce <docker ps filters…> — stop or pause (BACKUP_MODE) the running containers that match
+quiesce() {
+    STOPPED_CONTAINERS=""
+    local -a state=(--filter status=running)
+    case "$BACKUP_MODE" in
+        stop) state+=(--filter status=restarting) ;;
+        pause) ;;
+        *) return 0 ;;
+    esac
+    local ids
+    ids="$(docker ps -q "$@" "${state[@]}")" || { log_warn "docker ps failed — the containers are left running"; return 0; }
+    STOPPED_CONTAINERS="$(tr '\n' ' ' <<< "$ids")"
+    [[ -n "${STOPPED_CONTAINERS// /}" ]] || return 0
+    STOP_IN_FLIGHT=true
+    # shellcheck disable=SC2086 # container IDs, one word each
+    (IFS=' '; docker "$BACKUP_MODE" $STOPPED_CONTAINERS >/dev/null) || log_warn "Some containers did not ${BACKUP_MODE}"
+    STOP_IN_FLIGHT=false
+}
+
 pause_project() {
     local proj="$1"   # $2 (the folder) is not needed: containers are found by the label
     case "$BACKUP_MODE" in
-        stop)
-            # By the project's label, like pause — not "cd dir && compose stop": that misses a project started
-            # under another name (-p, name:) — "compose stop" in the folder would act on another project. Only the containers
-            # that were running are stopped, and exactly those are started again.
-            log "  ${C_YELLOW}⏸${C_RESET}  docker stop on the running containers of project $proj"
-            STOPPED_CONTAINERS="$(docker ps -q --filter "label=com.docker.compose.project=$proj" | tr '\n' ' ')"
-            if [[ -n "${STOPPED_CONTAINERS// /}" ]]; then
-                # shellcheck disable=SC2086 # container IDs, one word each
-                (IFS=' '; docker stop $STOPPED_CONTAINERS >/dev/null) || log_warn "Some containers did not stop"
-            fi
-            ;;
-        pause)
-            log "  ${C_YELLOW}⏸${C_RESET}  docker pause on the containers of project $proj"
-            docker ps -q --filter "label=com.docker.compose.project=$proj" | xargs -r docker pause >/dev/null || log_warn "Some containers did not pause"
-            ;;
-        hot) : ;;
+        # By the project's label — not "cd dir && compose stop": that misses a project started under another
+        # name (-p, name:), and "compose stop" in the folder would act on another project
+        stop)  log "  ${C_YELLOW}⏸${C_RESET}  docker stop on the running containers of project $proj" ;;
+        pause) log "  ${C_YELLOW}⏸${C_RESET}  docker pause on the containers of project $proj" ;;
     esac
+    quiesce --filter "label=com.docker.compose.project=$proj"
 }
 
+# Brings back what quiesce took down. 1 if a container did not come back.
 resume_project() {
-    local proj="$1"
+    local rc=0 id
+    [[ -n "${STOPPED_CONTAINERS// /}" ]] || return 0
     case "$BACKUP_MODE" in
         stop)
             log "  ${C_GREEN}▶${C_RESET}  docker start on the containers stopped for the backup"
-            if [[ -n "${STOPPED_CONTAINERS// /}" ]]; then
+            # Interrupted in the middle of "docker stop": the daemon may still be stopping them, and a start now
+            # would be a no-op followed by the stop. Asking to stop again waits for it to finish.
+            if $STOP_IN_FLIGHT; then
                 # shellcheck disable=SC2086
-                (IFS=' '; docker start $STOPPED_CONTAINERS >/dev/null) || log_warn "Some containers did not start"
+                (IFS=' '; docker stop $STOPPED_CONTAINERS >/dev/null 2>&1) || true
+                STOP_IN_FLIGHT=false
             fi
-            STOPPED_CONTAINERS=""
+            # shellcheck disable=SC2086
+            (IFS=' '; docker start $STOPPED_CONTAINERS >/dev/null) || { log_err "Some containers did NOT start again: docker start $STOPPED_CONTAINERS"; rc=1; }
             ;;
         pause)
             log "  ${C_GREEN}▶${C_RESET}  docker unpause"
-            docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "status=paused" | xargs -r docker unpause >/dev/null || true
+            for id in $(tr ' ' '\n' <<< "$STOPPED_CONTAINERS"); do
+                [[ "$(docker inspect --format '{{.State.Status}}' "$id" 2>/dev/null)" == "paused" ]] || continue
+                docker unpause "$id" >/dev/null || { log_err "A container did NOT unpause: docker unpause $id"; rc=1; }
+            done
             ;;
-        hot) : ;;
     esac
+    STOPPED_CONTAINERS=""
+    return $rc
 }
 
 # ==============================================================================
@@ -813,6 +852,13 @@ run_hook() {
     return 0
 }
 
+# note_missing <fail_marker> <metadata.txt> — what did not make it in goes into the archive too: a restore and
+# verify-restore.sh then say that this backup is not complete
+note_missing() {
+    [[ -f "$1" ]] || return 0
+    sed -n 's/^fail:/MISSING=/p' "$1" >> "$2"
+}
+
 # ==============================================================================
 # 6. BACKUP OF ONE PROJECT
 # ==============================================================================
@@ -837,11 +883,14 @@ backup_project() {
     # DUMP_RECORD — which dumps this run made and which are older (see _db_done in lib.sh)
     local DUMP_RECORD="${BACKUP_ROOT}/.dumps_${proj//\//_}" dumps_archived=false
     rm -f "$DUMP_RECORD"
-    auto_dump_databases "$proj" "$dir" "$TIMESTAMP" || log_warn "Database auto-dump finished with an error, continuing..."
+    auto_dump_databases "$proj" "$dir" "$TIMESTAMP" "$fail_marker" \
+        || log_warn "Database auto-dump finished with an error, continuing..."
 
     # 6.2 — Pre-backup hook (your custom one — for non-standard databases, cleanup etc.)
     if ! run_hook "$dir" "pre-backup-hook.sh" "$proj"; then
-        log_warn "pre-backup-hook failed, continuing the backup..."
+        # What the hook prepares (a dump of its own, an export) is then missing from the archive
+        log_warn "pre-backup-hook did not succeed, continuing the backup..."
+        echo "fail:pre-backup-hook:$dir/pre-backup-hook.sh" >> "$fail_marker"
     fi
 
     # 6.3 — Metadata
@@ -867,10 +916,10 @@ backup_project() {
         docker inspect "$cid" > "${proj_dir}/inspect/${cname}.json" 2>/dev/null || true
     done < <(docker ps -aq --filter "label=com.docker.compose.project=$proj")
 
-    # 6.4 — Stop/pause (unless the mode is hot)
-    pause_project "$proj" "$dir"
+    # 6.4 — Stop/pause (unless the mode is hot). Marked first: an interrupt during the stop must bring them back
     PAUSED_PROJECT="$proj"
     PAUSED_DIR="$dir"
+    pause_project "$proj" "$dir"
 
     # 6.5 — Volume backup (parallel)
     if [[ "$BACKUP_VOLUMES" == "true" ]]; then
@@ -932,7 +981,8 @@ backup_project() {
     fi
 
     # 6.7 — Resume the containers
-    resume_project "$proj" "$dir"
+    local resume_failed=false
+    resume_project "$proj" "$dir" || resume_failed=true
     PAUSED_PROJECT=""
     PAUSED_DIR=""
 
@@ -998,6 +1048,7 @@ backup_project() {
 
     # 6.11 — Final assembly into one archive
     log "  📦 Packing the project into a single archive..."
+    note_missing "$fail_marker" "${proj_dir}/metadata.txt"
     local final_archive="${BACKUP_ROOT}/${proj}__${TIMESTAMP}.tar.gz"
     tar_gz "$final_archive" -C "$BACKUP_ROOT" "$proj" \
         || { log_err "Could not pack project $proj"; return 1; }
@@ -1079,6 +1130,11 @@ backup_project() {
         sed -n 's/^warn:/    • /p' "$fail_marker" >&2
     fi
 
+    if $resume_failed; then
+        log_err "$proj: the archive is saved, but some of its containers did NOT start again — check them"
+        return 1
+    fi
+
     log_done "$proj  (size: $size_human, time: $(fmt_duration $proj_dur))"
     return 0
 }
@@ -1134,16 +1190,15 @@ backup_standalone() {
         echo "ENCRYPTED=${ENCRYPT_BACKUPS:-false}"
     } > "${proj_dir}/metadata.txt"
 
+    local resume_failed=false
     for cid in "${STANDALONE_CONTAINERS[@]}"; do
         local cname; cname="$(docker inspect --format '{{.Name}}' "$cid" | sed 's|^/||')"
         log "  📦 Container: $cname"
         docker inspect "$cid" > "${proj_dir}/inspect/${cname}.json"
 
-        if [[ "$BACKUP_MODE" == "pause" ]]; then
-            docker pause "$cid" >/dev/null 2>&1 || true
-        elif [[ "$BACKUP_MODE" == "stop" ]]; then
-            docker stop "$cid" >/dev/null 2>&1 || true
-        fi
+        # Only a running one is stopped or paused, and only that one is started again
+        PAUSED_PROJECT="$cname (outside compose)"
+        quiesce --filter "id=$cid"
 
         if [[ "$BACKUP_VOLUMES" == "true" ]]; then
             while IFS= read -r vol; do
@@ -1164,13 +1219,11 @@ backup_standalone() {
             done < <(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$cid")
         fi
 
-        if [[ "$BACKUP_MODE" == "pause" ]]; then
-            docker unpause "$cid" >/dev/null 2>&1 || true
-        elif [[ "$BACKUP_MODE" == "stop" ]]; then
-            docker start "$cid" >/dev/null 2>&1 || true
-        fi
+        resume_project "$PAUSED_PROJECT" || resume_failed=true
+        PAUSED_PROJECT=""
     done
 
+    note_missing "$fail_marker" "${proj_dir}/metadata.txt"
     local final_archive="${BACKUP_ROOT}/${proj}__${TIMESTAMP}.tar.gz"
     tar_gz "$final_archive" -C "$BACKUP_ROOT" "$proj" \
         || { log_err "Standalone: could not pack the archive"; return 1; }
@@ -1219,6 +1272,10 @@ backup_standalone() {
     if [[ -f "$fail_marker" ]] && grep -q '^fail:' "$fail_marker"; then
         log_err "Standalone: backup INCOMPLETE, part of the data did not make it into the archive:"
         sed -n 's/^fail:/    • /p' "$fail_marker" >&2
+        return 1
+    fi
+    if $resume_failed; then
+        log_err "Standalone: the archive is saved, but a container did NOT start again — check it"
         return 1
     fi
     log_ok "Standalone done"
@@ -1329,6 +1386,17 @@ cleanup_old_backups() {
     local plan
     plan="$(printf '%s\n' "$objects" | plan_rotation)"
 
+    # Projects in this storage that are neither here nor ever backed up from here
+    local foreign
+    foreign="$(awk -F'\t' -v p="${BACKUP_PREFIX}/" 'index($1, p) == 1 { s = substr($1, length(p) + 1); if (split(s, a, "/") >= 3) print a[1] }' <<< "$objects" \
+        | sort -u | grep -vxF -f <(printf '%s\n' "$ROTATION_LIVE_PROJECTS" "$ROTATION_KNOWN_PROJECTS" | grep -v '^$') || true)"
+    if [[ -n "$foreign" ]]; then
+        local -a others=()
+        mapfile -t others <<< "$foreign"
+        log "  Left alone, never backed up by this server: $(join_list "${others[@]}")"
+        log "    (another server's under the same prefix, or removed from here long ago: drop-project.sh NAME deletes them)"
+    fi
+
     local deleted=0 kept=0 decision key
     local kproj
     while IFS=$'\t' read -r decision key; do
@@ -1401,6 +1469,20 @@ for n in ${REMOTE_LIST[@]+"${REMOTE_LIST[@]}"}; do
 done
 CURRENT_PROJECT=""
 
+# The projects this run saw here: from now on their copies may age out once they are gone
+if [[ -n "$PROJECT_FILTER" ]]; then
+    ROTATION_LIVE_PROJECTS="$(printf '%s\n' ${PROJECTS[@]+"${!PROJECTS[@]}"} ${REMOTE_LIST[@]+"${REMOTE_LIST[@]/#/_db_}"})"
+else
+    # Left out by EXCLUDE_PROJECTS counts as live: the project is still here, only not backed up.
+    ROTATION_LIVE_PROJECTS="$(printf '%s\n' ${PROJECTS[@]+"${!PROJECTS[@]}"} ${EXCLUDED[@]+"${!EXCLUDED[@]}"} "_standalone_${HOSTNAME}" \
+        ${REMOTE_LIST[@]+"${REMOTE_LIST[@]/#/_db_}"})"
+fi
+export ROTATION_LIVE_PROJECTS
+if (( TOTAL_SUCCESS > 0 )); then
+    known_projects_add "$ROTATION_LIVE_PROJECTS" \
+        || log_warn "Could not write $(known_projects_file): copies of removed projects will not age out"
+fi
+
 # Rotation — skipped if there was a project filter (deleting others' backups is dangerous)
 if [[ -n "$PROJECT_FILTER" ]]; then
     log ""
@@ -1412,11 +1494,19 @@ elif (( TOTAL_SUCCESS == 0 )); then
     log ""
     log_warn "🧹 Rotation skipped: not a single successful backup in this run"
 else
-    # Live projects — for rotation: for them it protects the last copies, for the rest it doesn't (plan_rotation).
-    # Left out by EXCLUDE_PROJECTS counts as live: the project is still here, only not backed up.
-    ROTATION_LIVE_PROJECTS="$(printf '%s\n' "${!PROJECTS[@]}" ${EXCLUDED[@]+"${!EXCLUDED[@]}"} "_standalone_${HOSTNAME}" \
-        ${REMOTE_LIST[@]+"${REMOTE_LIST[@]/#/_db_}"})"
-    export ROTATION_LIVE_PROJECTS
+    # For the live projects rotation protects the last copies; for the gone ones it doesn't; the ones this
+    # server never had, and the ones that failed in this run, it leaves alone (plan_rotation).
+    ROTATION_KNOWN_PROJECTS="$(cat "$(known_projects_file)" 2>/dev/null || true)"
+    ROTATION_HELD_PROJECTS=""
+    for f in ${FAILED_PROJECTS[@]+"${FAILED_PROJECTS[@]}"}; do
+        case "$f" in
+            "containers outside compose") f="_standalone_${HOSTNAME}" ;;
+            "database "*) f="_db_${f#database }" ;;
+        esac
+        ROTATION_HELD_PROJECTS+="${f}"$'\n'
+    done
+    export ROTATION_KNOWN_PROJECTS ROTATION_HELD_PROJECTS
+    [[ -n "$ROTATION_HELD_PROJECTS" ]] && log_warn "🧹 No old copies are deleted for what failed in this run"
     for role in primary ${S3_COPIES[@]+"${S3_COPIES[@]}"}; do
         cleanup_old_backups "$role" || log_warn "Rotation ($(s3_label "$role")) finished with an error"
     done

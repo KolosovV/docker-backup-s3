@@ -689,12 +689,14 @@ verify_project() {
         mkdir -p "$pd_dir"
         tar xzf "${proj_inner}/project_dir.tar.gz" -C "$pd_dir" 2>/dev/null || true
 
-        # Look for db-dumps
-        local dumps_dir
-        dumps_dir=$(find "$pd_dir" -maxdepth 3 -type d -name "db-dumps" 2>/dev/null | head -1)
+        # Look for the dumps: <project folder>/<DB_DUMPS_DIR>
+        local dumps_dir="" candidate
+        for candidate in "$pd_dir"/*/"${DB_DUMPS_DIR:-db-dumps}"; do
+            [[ -d "$candidate" ]] && { dumps_dir="$candidate"; break; }
+        done
 
-        if [[ -n "$dumps_dir" && -d "$dumps_dir" ]]; then
-            log "  🗄  Checking DB dumps in $(basename "$(dirname "$dumps_dir")")/db-dumps/..."
+        if [[ -n "$dumps_dir" ]]; then
+            log "  🗄  Checking DB dumps in ${dumps_dir#"$pd_dir"/}/..."
             local dump_failed=0 drc
 
             # PostgreSQL dumps
@@ -781,6 +783,16 @@ verify_project() {
                 return 1
             fi
         fi
+    fi
+
+    # The backup says itself what did not make it in (a failed database dump, a volume, a bind mount)
+    if [[ -f "${proj_inner}/metadata.txt" ]] && grep -q '^MISSING=' "${proj_inner}/metadata.txt"; then
+        local missing
+        missing="$(sed -n 's/^MISSING=//p' "${proj_inner}/metadata.txt" | tr '\n' ' ')"
+        log_err "    The backup is INCOMPLETE — not in it: ${missing}"
+        FAILED_PROJECTS+=("$project")
+        FAILURE_REASONS+=("the latest backup is incomplete: ${missing% }")
+        return 1
     fi
 
     log_ok "${C_BOLD}Check passed${C_RESET}"

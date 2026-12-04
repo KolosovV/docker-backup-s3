@@ -741,8 +741,10 @@ fi
 # ==============================================================================
 section "Cron"
 
-if crontab -l 2>/dev/null | grep -q "docker-backup.sh"; then
-    cron_line=$(crontab -l 2>/dev/null | grep "docker-backup.sh" | head -1)
+# Our job: a line running this installation's script, not any script with a similar name
+cron_line="$(crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' \
+    | grep -F -e "${SCRIPT_DIR}/docker-backup.sh" -e "/docker-backup-s3/docker-backup.sh" | head -n 1 || true)"
+if [[ -n "$cron_line" ]]; then
     ok "Cron job configured: $cron_line"
 
     # Which aws cron will find: it has its own trimmed PATH (the PATH= line in the crontab)
