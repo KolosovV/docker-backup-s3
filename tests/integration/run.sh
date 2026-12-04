@@ -37,6 +37,9 @@ bad()  { FAILS=$((FAILS + 1)); echo "  FAIL $*"; }
 step() { echo; echo "== $*"; }
 check() { local what="$1"; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
 die()  { echo "FATAL: $*"; exit 1; }
+# Not cmp: several distributions come without diffutils
+same_file() { [[ -f "$1" && -f "$2" && "$(sha256sum < "$1")" == "$(sha256sum < "$2")" ]]; }
+volume_exists() { docker volume inspect "$1" >/dev/null 2>&1; }
 
 cleanup() {
     if $KEEP; then echo "Kept: $IT, container $S3C"; return; fi
@@ -225,11 +228,11 @@ COPY="$IT/srv/${PROJ}-copy"
 if run copy docker-restore.sh -c "$CONF" -p "$PROJ" -t "$TS" -d "$COPY" -y; then ok "docker-restore.sh --dir exit 0"
 else bad "docker-restore.sh --dir failed"; show_tail copy; fi
 fingerprint > "$IT/after-copy.txt"
-check "the original's data is as before" cmp -s "$IT/before.txt" "$IT/after-copy.txt"
+check "the original's data is as before" same_file "$IT/before.txt" "$IT/after-copy.txt"
 check "nothing was renamed aside" test -z "$(find "$IT/srv" -maxdepth 1 -name '*.before-restore-*')"
-check "the copy holds the project's files" cmp -s "$PDIR/.env" "$COPY/.env"
+check "the copy holds the project's files" same_file "$PDIR/.env" "$COPY/.env"
 for v in pgdata mdbdata appdata; do
-    check "the volume $v under the copy's name" docker volume inspect "${PROJ}-copy_$v"
+    check "the volume $v under the copy's name" volume_exists "${PROJ}-copy_$v"
 done
 check "the bind folder outside the project is listed as not restored" grep -q "bind mount $EXT (already on this host)" "$IT/copy.out"
 check "the copy is not started" test -z "$(docker ps -aq --filter "label=com.docker.compose.project=${PROJ}-copy")"
@@ -243,7 +246,7 @@ if mount -t tmpfs tmpfs "$MNT" 2>/dev/null; then
     if run mounted docker-restore.sh -c "$CONF" -p "$PROJ" -t "$TS" -d "$MNT" --no-start -y; then ok "restore into a mount point exit 0"
     else bad "restore into a mount point failed"; show_tail mounted; fi
     check "still a mount point" mountpoint -q "$MNT"
-    check "the project's files are on it" cmp -s "$PDIR/.env" "$MNT/.env"
+    check "the project's files are on it" same_file "$PDIR/.env" "$MNT/.env"
     check "what it held is kept aside" bash -c 'grep -q "was on the disk" "$1"/.before-restore-*/earlier.txt' _ "$MNT"
     umount "$MNT"
     docker volume rm "${PROJ}-mnt_pgdata" "${PROJ}-mnt_mdbdata" "${PROJ}-mnt_appdata" >/dev/null 2>&1
