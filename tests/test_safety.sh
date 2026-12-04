@@ -232,6 +232,28 @@ backup; rc=$?
 check "the run fails" test "$rc" -ne 0
 check "and names the hook" grep -q 'pre-backup-hook:' "$W/out"
 
+section "--dry-run with hooks: the plan says which run, and runs nothing"
+reset; conf; project_folder app; container w app running
+mkdir -p "$H/outside"
+printf '%s
+' "$H/app/files" "$H/outside" /var/run/docker.sock > "$F/c/w/binds"
+chmod 755 "$H/app"
+printf '#!/bin/sh
+touch "%s"
+' "$W/hook-ran" > "$H/app/pre-backup-hook.sh"; chmod 755 "$H/app/pre-backup-hook.sh"
+printf '#!/bin/sh
+exit 0
+' > "$H/app/post-backup-hook.sh"; chmod 775 "$H/app/post-backup-hook.sh"
+backup --dry-run; rc=$?
+check "the plan is made (exit $rc)" test "$rc" -eq 0
+check "to its end" grep -q 'DRY-RUN END' "$W/out"
+check "a hook of root's will be run" grep -q 'pre-backup-hook.sh will be run' "$W/out"
+check "a group-writable one will not" grep -q 'post-backup-hook.sh will NOT be run: .*writable' "$W/out"
+check "and no hook ran" test ! -e "$W/hook-ran"
+check "a bind inside the project folder is not called skipped" grep -q "$H/app/files (in the project folder)" "$W/out"
+check "a blacklisted one is" grep -q '/var/run/docker.sock (skipped: blacklist)' "$W/out"
+check "one outside is listed to be copied" bash -c 'grep -F -- "- $1" "$2" | grep -vq skipped' _ "$H/outside" "$W/out"
+
 # ------------------------------------------------------------------------------
 section "BACKUP_MODE=stop and pause: only what ran is stopped, and exactly that is brought back"
 reset; conf 'BACKUP_MODE="stop"' 'AUTO_DUMP_DATABASES="false"'

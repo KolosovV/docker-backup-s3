@@ -8,6 +8,14 @@ on update (a config change that `update.sh` can't do for you), **minor** — new
 
 The installed version: `docker-backup-s3 version` (or the `VERSION` file).
 
+## [2.4.1] — 2026-12-04
+
+### Fixed
+- `--dry-run` stopped with `hook_trusted: command not found` on a project that has an executable
+  `pre-backup-hook.sh` or `post-backup-hook.sh` (since 2.2.0 or earlier; real runs were not affected).
+- The plan called bind mounts inside the project folder "skipped", although they are copied with the folder.
+  It now says which are in the project folder and which are skipped by the blacklist.
+
 ## [2.4.0] — 2026-12-04
 
 Fixes of a full review of the scripts. Several of them change what you see after updating — read
@@ -631,7 +639,8 @@ The first public release.
 - `update.sh` with a backup copy, `--rollback` and config migration (`S3_*` → `PRIMARY_S3_*`).
 - The `docker-backup` command: a menu for everything above, plus subcommands for scripts.
 
-[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.4.1...HEAD
+[2.4.1]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.1
 [2.4.0]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.0
 [2.3.1]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.3.1
 [2.3.0]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.3.0

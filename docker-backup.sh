@@ -478,6 +478,27 @@ if [[ -n "${EXCLUDE_PROJECTS:-}" ]]; then
     fi
 fi
 
+# hook_trusted <hook> — a hook runs as root, so only one that no one but root can change: the file and its
+# folder are root's, and neither is writable by the group or others. SCAN_DIRS includes /home: without this,
+# any user of the host could put a compose file and a pre-backup-hook.sh in their home folder and have it run as
+# root that night. On failure: HOOK_ERR.
+HOOK_ERR=""
+hook_trusted() {
+    local hook="$1" p st me
+    me="$(id -u)"; HOOK_ERR=""
+    for p in "$hook" "$(dirname "$hook")"; do
+        st="$(stat -L -c '%u %a' "$p" 2>/dev/null)" || { HOOK_ERR="cannot stat $p"; return 1; }
+        if [[ "${st% *}" != "$me" ]]; then
+            HOOK_ERR="$p belongs to uid ${st% *}, not root"; return 1
+        fi
+        if (( 8#${st#* } & 8#022 )); then
+            HOOK_ERR="$p is writable by the group or others (mode ${st#* })"; return 1
+        fi
+    done
+    [[ -L "$hook" ]] && { HOOK_ERR="$hook is a symbolic link"; return 1; }
+    return 0
+}
+
 # ==============================================================================
 # DRY-RUN: show the plan and exit
 # ==============================================================================
@@ -507,8 +528,14 @@ if [[ "$DRY_RUN" == "true" ]]; then
         if [[ -n "$local_binds" ]]; then
             log "   Bind-mounts:"
             while IFS= read -r b; do
-                if is_bind_blacklisted "$b" || path_within "$b" "${PROJECTS[$proj]}"; then
-                    log "     ${C_DIM}- $b (skipped)${C_RESET}"
+                if path_within "$b" "${PROJECTS[$proj]}"; then
+                    if [[ "$BACKUP_PROJECT_DIR" == "true" ]]; then
+                        log "     ${C_DIM}- $b (in the project folder)${C_RESET}"
+                    else
+                        log "     ${C_DIM}- $b (skipped: in the project folder, and BACKUP_PROJECT_DIR is off)${C_RESET}"
+                    fi
+                elif is_bind_blacklisted "$b"; then
+                    log "     ${C_DIM}- $b (skipped: blacklist)${C_RESET}"
                 else
                     # BIND_EXCLUDE_PATHS that fall inside this bind — shown, so the plan says what really goes in
                     plan_excl=(); plan_in=()
@@ -805,27 +832,6 @@ backup_bind_mount() {
 # ==============================================================================
 # 5. PRE/POST HOOK EXECUTION
 # ==============================================================================
-# hook_trusted <hook> — a hook runs as root, so only one that no one but root can change: the file and its
-# folder are root's, and neither is writable by the group or others. SCAN_DIRS includes /home: without this,
-# any user of the host could put a compose file and a pre-backup-hook.sh in their home folder and have it run as
-# root that night. On failure: HOOK_ERR.
-HOOK_ERR=""
-hook_trusted() {
-    local hook="$1" p st me
-    me="$(id -u)"; HOOK_ERR=""
-    for p in "$hook" "$(dirname "$hook")"; do
-        st="$(stat -L -c '%u %a' "$p" 2>/dev/null)" || { HOOK_ERR="cannot stat $p"; return 1; }
-        if [[ "${st% *}" != "$me" ]]; then
-            HOOK_ERR="$p belongs to uid ${st% *}, not root"; return 1
-        fi
-        if (( 8#${st#* } & 8#022 )); then
-            HOOK_ERR="$p is writable by the group or others (mode ${st#* })"; return 1
-        fi
-    done
-    [[ -L "$hook" ]] && { HOOK_ERR="$hook is a symbolic link"; return 1; }
-    return 0
-}
-
 run_hook() {
     local dir="$1" hook_name="$2" proj="$3"
     local hook="${dir}/${hook_name}"
