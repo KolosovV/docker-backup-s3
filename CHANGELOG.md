@@ -631,7 +631,8 @@ The first public release.
 - `update.sh` with a backup copy, `--rollback` and config migration (`S3_*` → `PRIMARY_S3_*`).
 - The `docker-backup` command: a menu for everything above, plus subcommands for scripts.
 
-[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.3.1...HEAD
+[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.0
 [2.3.1]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.3.1
 [2.3.0]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.3.0
 [2.2.0]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.2.0
