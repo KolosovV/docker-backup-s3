@@ -224,6 +224,34 @@ folder_is_free() {
     [[ -z "$inside" ]]
 }
 
+# is_mount <dir> — something is mounted right there: the folder cannot be renamed
+is_mount() {
+    [[ -d "$1" && ! -L "$1" ]] || return 1
+    [[ "$(stat -c %d "$1" 2>/dev/null)" != "$(stat -c %d "$(dirname "$1")" 2>/dev/null)" ]] && return 0
+    command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$1"
+}
+
+# fill_folder <unpacked folder> <target> <aside> — put the unpacked project into a folder that stays where it is
+# (a mount point): what the target holds moves into <aside> inside it, the unpacked files take its place.
+# lost+found of a file system stays. 1 if something could not be moved: nothing is deleted either way.
+fill_folder() {
+    local from="$1" target="$2" aside="$3" x
+    local -a old=() new=()
+    mapfile -d '' -t old < <(find "$target" -mindepth 1 -maxdepth 1 ! -name 'lost+found' \
+        ! -name '.docker-restore.*' ! -name '.before-restore-*' -print0)
+    if (( ${#old[@]} )); then
+        log "    📦 Saving what the folder holds to: $aside"
+        mkdir "$aside" || return 1
+        for x in "${old[@]}"; do mv -- "$x" "$aside/" || return 1; done
+    fi
+    mapfile -d '' -t new < <(find "$from" -mindepth 1 -maxdepth 1 -print0)
+    for x in ${new[@]+"${new[@]}"}; do
+        [[ "$(basename "$x")" == "lost+found" && -e "$target/lost+found" ]] && continue
+        mv -- "$x" "$target/" || return 1
+    done
+    chown --reference="$from" "$target" && chmod --reference="$from" "$target"
+}
+
 # ==============================================================================
 # What is inside an unpacked backup (--contents)
 # ==============================================================================
@@ -867,9 +895,13 @@ restore_one_project() {
             # Unpacked aside first, then moved into place. Unpacking straight into the parent folder wrote over
             # the original whenever --dir was its neighbour (the archive holds the folder under its own name),
             # and a broken archive left the folder half-written.
+            # A folder with something mounted on it (a data disk at the project's path) stays where it is and
+            # gets the files; it is unpacked on that file system, which is the one with the room for them
+            local keep_folder=false staging_in="$parent_dir"
+            if is_mount "$TARGET_DIR"; then keep_folder=true; staging_in="$TARGET_DIR"; fi
             local staging
-            staging="$(mktemp -d "${parent_dir}/.docker-restore.XXXXXX")" \
-                || { log_err "Cannot create a temporary folder in $parent_dir"; return 1; }
+            staging="$(mktemp -d "${staging_in}/.docker-restore.XXXXXX")" \
+                || { log_err "Cannot create a temporary folder in $staging_in"; return 1; }
             # shellcheck disable=SC2064
             trap "rm -rf '$TMP_DIR' '$staging'" RETURN
             tar xzf "${PROJ_BACKUP_DIR}/project_dir.tar.gz" -C "$staging" \
@@ -879,14 +911,30 @@ restore_one_project() {
             (( ${#unpacked[@]} == 1 )) \
                 || { log_err "project_dir.tar.gz does not hold a single folder — $TARGET_DIR is untouched"; return 1; }
 
-            local backup_existing=""
-            if [[ -e "$TARGET_DIR" || -L "$TARGET_DIR" ]]; then
-                backup_existing="${TARGET_DIR}.before-restore-$(date +%s)"
+            local backup_existing="" stamp
+            stamp="$(date +%s)"
+            if ! $keep_folder && [[ -e "$TARGET_DIR" || -L "$TARGET_DIR" ]]; then
+                backup_existing="${TARGET_DIR}.before-restore-${stamp}"
                 log "    📦 Saving the current folder to: $backup_existing"
-                mv -T "$TARGET_DIR" "$backup_existing" \
-                    || { log_err "Cannot rename $TARGET_DIR (a mount point?) — it is untouched. Take the files from --extract-to"; return 1; }
+                if ! mv -T "$TARGET_DIR" "$backup_existing"; then
+                    # Cannot be renamed (a bind mount of the same disk, say): then it stays and gets the files
+                    [[ -d "$TARGET_DIR" && ! -L "$TARGET_DIR" && ! -e "$backup_existing" ]] \
+                        || { log_err "Cannot rename $TARGET_DIR — it is untouched"; return 1; }
+                    log "    The folder cannot be renamed: it stays, and gets the files"
+                    keep_folder=true; backup_existing=""
+                fi
             fi
-            if ! mv -T "${unpacked[0]}" "$TARGET_DIR"; then
+            if $keep_folder; then
+                fill_folder "${unpacked[0]}" "$TARGET_DIR" "${TARGET_DIR}/.before-restore-${stamp}" || {
+                    log_err "Could not put the files into $TARGET_DIR. Nothing is lost: the previous ones are in it or in"
+                    log_err "  ${TARGET_DIR}/.before-restore-${stamp}, the unpacked backup is in ${staging}"
+                    # shellcheck disable=SC2064 # the staging folder stays: it holds the unpacked backup
+                    trap "rm -rf '$TMP_DIR'" RETURN
+                    return 1
+                }
+                [[ -d "${TARGET_DIR}/.before-restore-${stamp}" ]] \
+                    && log_warn "    Delete ${TARGET_DIR}/.before-restore-${stamp} once checked: the next backup would include it"
+            elif ! mv -T "${unpacked[0]}" "$TARGET_DIR"; then
                 log_err "Cannot move the unpacked folder to $TARGET_DIR"
                 [[ -n "$backup_existing" ]] && mv -T "$backup_existing" "$TARGET_DIR" && log "    The previous folder is back in place"
                 return 1
