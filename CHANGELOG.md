@@ -8,6 +8,23 @@ on update (a config change that `update.sh` can't do for you), **minor** — new
 
 The installed version: `docker-backup-s3 version` (or the `VERSION` file).
 
+## [Unreleased]
+
+## [2.4.2] — 2026-12-20
+
+### Fixed
+- A restore in place did not stop the project's running containers: the folder and volumes were replaced under
+  them and `docker compose up -d` left them as they were. They are now stopped first (if they cannot be stopped,
+  nothing is restored), and started again by `up -d`; with `--no-start` they stay stopped. A copy (`--dir`) and
+  `--only-volume` leave running containers alone, as before.
+- The menu: while a list of projects or backups is read from S3 (or docker), a "Loading…" box is shown instead of a
+  bare terminal that looks hung.
+- The same for containers outside compose (`_standalone_*` archives, which never had anything to start them again)
+  and for other projects that hold a volume of the backup: they are stopped before the data is replaced and
+  started again afterwards (not with `--no-start`).
+- When part of a restore failed, the message now lists the containers that were stopped and left stopped.
+- The menu shows a "Loading…" / "Checking…" box also during the storage access and proxy checks.
+
 ## [2.4.1] — 2026-12-04
 
 ### Fixed
@@ -639,7 +656,8 @@ The first public release.
 - `update.sh` with a backup copy, `--rollback` and config migration (`S3_*` → `PRIMARY_S3_*`).
 - The `docker-backup` command: a menu for everything above, plus subcommands for scripts.
 
-[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.4.2...HEAD
+[2.4.2]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.2
 [2.4.1]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.1
 [2.4.0]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.0
 [2.3.1]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.3.1

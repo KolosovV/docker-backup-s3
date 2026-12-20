@@ -169,6 +169,7 @@ menu_backup() {
             all)    run_tool docker-backup.sh -c "$CONFIG_FILE" ;;
             dryall) run_tool docker-backup.sh -c "$CONFIG_FILE" --dry-run ;;
             pick|drypick)
+                ui_wait "Looking for compose projects on this host…"
                 list="$("${SCRIPT_DIR}/docker-backup.sh" -c "$CONFIG_FILE" --list)"
                 if [[ -z "$list" ]]; then ui_msg "No compose projects found on this host."; continue; fi
                 local -a items=(); local p
@@ -191,12 +192,14 @@ menu_restore() {
     UI_TITLE="Restore"
     role="$(pick_storage "Restore from which storage?")" || return 0
 
+    ui_wait "Loading the list of projects $(s3_label "$role" in)…"
     list="$(s3_folders "$role" "${BACKUP_PREFIX}/")"
     if [[ -z "$list" ]]; then ui_msg "No backups found $(s3_label "$role" in)."; return 0; fi
     local -a items=()
     while IFS= read -r p; do [[ -n "$p" ]] && items+=("$p" ""); done <<< "$list"
     proj="$(ui_menu "Project $(s3_label "$role" in):" "${items[@]}")" || return 0
 
+    ui_wait "Loading the backups of ${proj} $(s3_label "$role" in)…"
     list="$(s3_folders "$role" "${BACKUP_PREFIX}/${proj}/" | sort -r)"
     if [[ -z "$list" ]]; then ui_msg "No backups of ${proj} found."; return 0; fi
     items=()
@@ -214,9 +217,9 @@ menu_restore() {
     local -a args=(-c "$CONFIG_FILE" --from "$role" -p "$proj" -t "$ts" -y)
     case "$action" in
         full)
-            ui_yesno "Restore ${proj} from ${ts} in place?\n\nExisting data of the project on this host will be overwritten, then it is started (docker compose up -d)." n || return 0 ;;
+            ui_yesno "Restore ${proj} from ${ts} in place?\n\nThe running containers of the project are stopped, its data on this host is overwritten, then it is started (docker compose up -d)." n || return 0 ;;
         nostart)
-            ui_yesno "Restore ${proj} from ${ts} in place without starting it?\n\nExisting data of the project on this host will be overwritten." n || return 0
+            ui_yesno "Restore ${proj} from ${ts} in place without starting it?\n\nThe running containers of the project are stopped and its data on this host is overwritten; they stay stopped." n || return 0
             args+=(--no-start) ;;
         dir)
             dir="$(ui_input "Folder to restore the project into" "/tmp/restore-${proj}")" || return 0
@@ -301,6 +304,7 @@ menu_checks() {
                 elif [[ "$choice" == "full" ]]; then run_tool verify-restore.sh -c "$CONFIG_FILE" --from "$role" --standard --no-notify
                 elif [[ "$choice" == "deep" ]]; then run_tool verify-restore.sh -c "$CONFIG_FILE" --from "$role" --deep --no-notify
                 else
+                    ui_wait "Loading the list of projects $(s3_label "$role" in)…"
                     list="$(s3_folders "$role" "${BACKUP_PREFIX}/")"
                     [[ -z "$list" ]] && { ui_msg "No backups found $(s3_label "$role" in)."; continue; }
                     local -a items=()
@@ -504,6 +508,7 @@ proxy_check_all() {
     local r report=""
     for r in "${S3_ROLES[@]}"; do
         [[ "$r" == primary ]] || s3_enabled "$r" || continue
+        ui_wait "Checking $(s3_label "$r" title) through its route…"
         proxy_check "$r"
         report+="$(s3_label "$r" title) — $(proxy_route_line "$(s3_proxy_route "$r")" "$(s3_proxy "$r")"):"$'\n'"${CERT_REPORT}"$'\n'
     done
@@ -535,6 +540,7 @@ menu_store_route() {
     conf_set "${p}_PROXY" "$cur" --allow-empty
     reload_conf
     # Checked right away: a wrong route fails every upload, and it's better to hear it now
+    ui_wait "Checking ${title} through its route…"
     proxy_check "$role"
     ui_msg "${title}: $(proxy_route_line "$(s3_proxy_route "$role")" "$(s3_proxy "$role")").
 ${CERT_REPORT}"
@@ -593,6 +599,7 @@ Options: $(s3_var "$role" OPTS_EXTRA)" "${items[@]}")" || return 0
                 reload_conf ;;
             check)
                 if ! s3_complete "$role"; then ui_msg "Fill in the connection first (keys, endpoint, bucket)."; continue; fi
+                ui_wait "Checking access to ${title}…"
                 s3_cert_check "$title" "$(s3_var "$role" ACCESS_KEY)" "$(s3_var "$role" SECRET_KEY)" "$(s3_var "$role" REGION)" \
                     "$(s3_var "$role" ENDPOINT)" "$(s3_var "$role" BUCKET)" "$(s3_var "$role" ADDRESSING_STYLE)" 2>/dev/null >/dev/null
                 if [[ -n "$CERT_OPTS" && "$(s3_var "$role" OPTS_EXTRA)" != *--ca-bundle* ]]; then
@@ -690,6 +697,7 @@ notify_when() {
 pick_projects() {
     local var="$1" text="$2" list p picked keep=""
     local -a items=() pats=()
+    ui_wait "Looking for compose projects on this host…"
     list="$("${SCRIPT_DIR}/docker-backup.sh" -c "$CONFIG_FILE" --list 2>/dev/null)"
     if [[ -z "$list" ]]; then ui_msg "No compose projects found on this host."; return 0; fi
     while IFS= read -r p; do

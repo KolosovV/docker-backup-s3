@@ -877,6 +877,49 @@ restore_one_project() {
         [[ -n "$their" ]] && original_here="containers of the project $PROJECT"
     fi
 
+    # 8.0 — Stop what runs on the data being replaced. A restore in place replaces the folder, the volumes and the
+    # bind mounts under the containers: a database that keeps running over replaced files corrupts them, and "up -d"
+    # later leaves a container that is already running as it is. Stopped: the project's own containers, any other
+    # container that holds a volume of this backup (a shared volume), and for containers outside compose the ones
+    # the backup lists. A copy (--dir elsewhere) and --only-volume leave running containers alone.
+    # Stopped, not removed: "up -d" starts the project's again (or recreates them when the restored compose file
+    # differs), the others are started by 8.6.
+    local -a stopped_ids=() stopped_names=()
+    if ! $ELSEWHERE && [[ -z "$ONLY_VOLUME" ]]; then
+        local -A stop_ids=()
+        local ps_out cid sf sn
+        ps_out="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT")" \
+            || { log_err "docker does not answer — nothing is touched"; return 1; }
+        for cid in $ps_out; do stop_ids["$cid"]=1; done
+        for sf in "${PROJ_BACKUP_DIR}/volumes/"volume_*.tar.gz; do
+            [[ -f "$sf" ]] || continue
+            sn="$(basename "$sf" .tar.gz)"; sn="${sn#volume_}"
+            ps_out="$(docker ps -q --filter "volume=${sn}")" \
+                || { log_err "docker does not answer — nothing is touched"; return 1; }
+            for cid in $ps_out; do stop_ids["$cid"]=1; done
+        done
+        if [[ "$PROJECT" == _standalone_* ]]; then
+            for sf in "${PROJ_BACKUP_DIR}/inspect/"*.json; do
+                [[ -f "$sf" ]] || continue
+                sn="$(basename "$sf" .json)"
+                ps_out="$(docker ps -q --filter "name=^/${sn}\$")" \
+                    || { log_err "docker does not answer — nothing is touched"; return 1; }
+                for cid in $ps_out; do stop_ids["$cid"]=1; done
+            done
+        fi
+        stopped_ids=("${!stop_ids[@]}")
+        if (( ${#stopped_ids[@]} > 0 )); then
+            for cid in "${stopped_ids[@]}"; do
+                stopped_names+=("$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||')")
+            done
+            log "  ⏹  Stopping the running containers on this data (${#stopped_ids[@]}): $(join_list "${stopped_names[@]}")"
+            docker stop "${stopped_ids[@]}" >/dev/null \
+                || { log_err "Could not stop the containers — nothing is restored, the data is untouched"; return 1; }
+            log_ok "    Stopped"
+            [[ "$SKIP_START" == "true" ]] && log "    They stay stopped (--no-start): docker start $(join_list "${stopped_names[@]}")"
+        fi
+    fi
+
     # 8.1 — Project folder (left alone in --only-volume mode)
     if [[ -n "$ONLY_VOLUME" ]]; then
         log_info "  --only-volume mode: leaving the project folder and bind mounts alone"
@@ -1157,6 +1200,7 @@ restore_one_project() {
     if (( part_errors > 0 )); then
         log_err "$PROJECT: restore INCOMPLETE — ${part_errors} part(s) did not come back (see above)."
         log_err "  The project is NOT started, so it does not come up on missing data."
+        (( ${#stopped_names[@]} > 0 )) && log_err "  Stopped for the restore and left stopped: $(join_list "${stopped_names[@]}")"
         return 1
     fi
 
@@ -1209,6 +1253,18 @@ restore_one_project() {
                 return 1
             fi
         fi
+    fi
+
+    # 8.6 — Whatever 8.0 stopped and is not running now (containers outside compose, other projects on a shared
+    # volume, or the project's own when there was no compose file to start them with): started again
+    if (( ${#stopped_ids[@]} > 0 )) && [[ "$SKIP_START" != "true" ]]; then
+        local sid sname
+        for sid in "${stopped_ids[@]}"; do
+            [[ "$(docker inspect --format '{{.State.Running}}' "$sid" 2>/dev/null)" == "false" ]] || continue
+            sname="$(docker inspect --format '{{.Name}}' "$sid" 2>/dev/null | sed 's|^/||')"
+            if docker start "$sid" >/dev/null; then log_ok "  ▶ Started again: $sname"
+            else log_err "  Could not start $sname — docker start $sname"; fi
+        done
     fi
 
     log_done "$PROJECT restored successfully"

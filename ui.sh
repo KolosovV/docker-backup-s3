@@ -128,6 +128,17 @@ ui_later() {
     return 0
 }
 
+# ui_wait <text> — "wait, loading": a box that stays on the screen until the next dialog replaces it. For the
+# moments the script asks S3 or docker and the answer takes seconds; without it the menu is gone and the bare
+# terminal looks hung. Plain mode prints a dim line.
+ui_wait() {
+    case "$UI_MODE" in
+        whiptail) local t; t="$(_ui_clean "$1")"; _ui_size "$t"; _ui_whiptail --infobox "$t" "$(( UI_H > 8 ? 8 : UI_H ))" "$UI_W" >/dev/null || true ;;
+        plain)    printf '%s\n' "${C_DIM:-}$(_ui_clean "$1")${C_RESET:-}" >&2 ;;
+    esac
+    return 0
+}
+
 # ui_msg <text> — a message to read and confirm
 ui_msg() {
     case "$UI_MODE" in
@@ -524,6 +535,7 @@ store_wizard() {
     # it has one (<ROLE>_S3_PROXY, else S3_PROXY; "none" — straight): without it a closed host fails the check.
     local S3_CUR_PROXY="${ST[$role:PROXY]:-${S3_PROXY:-}}"
     [[ "$S3_CUR_PROXY" == none ]] && S3_CUR_PROXY=""
+    ui_wait "Checking access to ${title}…"
     s3_cert_check "$title" "$key" "$secret" "$region" "$ep" "$bucket" "$addr"
     [[ -n "$CERT_REPORT" ]] && ui_later "$CERT_REPORT"
 
