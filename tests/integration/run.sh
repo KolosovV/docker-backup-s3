@@ -44,7 +44,7 @@ volume_exists() { docker volume inspect "$1" >/dev/null 2>&1; }
 cleanup() {
     if $KEEP; then echo "Kept: $IT, container $S3C"; return; fi
     [[ -f "$PDIR/compose.yaml" ]] && docker compose -p "$PROJ" -f "$PDIR/compose.yaml" down -v --remove-orphans >/dev/null 2>&1
-    docker rm -f "$S3C" "$RPG" "$RMY" "$RMO" "$RRE" >/dev/null 2>&1
+    docker rm -f "$S3C" "$RPG" "$RMY" "$RMO" "$RRE" "${EXTRA:-}" >/dev/null 2>&1
     docker volume rm -f "${PROJ}_pgdata" "${PROJ}_appdata" >/dev/null 2>&1
     docker volume rm -f "${PROJ}-copy_pgdata" "${PROJ}-copy_mdbdata" "${PROJ}-copy_appdata" \
         "${PROJ}-mnt_pgdata" "${PROJ}-mnt_mdbdata" "${PROJ}-mnt_appdata" >/dev/null 2>&1
@@ -402,6 +402,34 @@ check "the secondary has the same objects and sizes" test "$(awk '{print $3, $4}
 check "webhook: storages synchronized" grep -q '^success|storages synchronized|' <<< "$(hook_msgs)"
 if run sync2 sync-s3.sh -c "$CONF" -y && grep -q 'already in sync' "$IT/sync2.out"; then ok "a second sync copies nothing"
 else bad "the second sync was not a no-op"; show_tail sync2; fi
+
+# ------------------------------------------------------------------------------
+step "Restore in place while the project runs: its containers (and one holding its volume) are stopped, then started"
+EXTRA="dbit-extra-$$"
+docker run -d --name "$EXTRA" --label docker-backup-s3.skip=true -v "${PROJ}_appdata:/held" alpine sleep 3600 >/dev/null \
+    || bad "cannot start the container that holds the volume"
+psql_q "insert into t values (999999, 'junk after the backup')" >/dev/null
+app_sh 'echo junk > /data/note.txt'
+db_id="$(docker ps -q --filter "label=com.docker.compose.project=$PROJ" --filter "label=com.docker.compose.service=db")"
+db_started="$(docker inspect -f '{{.State.StartedAt}}' "$db_id")"; extra_started="$(docker inspect -f '{{.State.StartedAt}}' "$EXTRA")"
+if run inplace docker-restore.sh -c "$CONF" -p "$PROJ" -t "$TS" -y; then ok "restore in place over a running project: exit 0"
+else bad "restore in place over a running project failed"; show_tail inplace; fi
+check "it says it stopped the containers" grep -q 'Stopping the running containers on this data' "$IT/inplace.out"
+check "the project's database was stopped and started again" test "$(docker inspect -f '{{.State.StartedAt}}' "$(docker ps -q --filter "label=com.docker.compose.project=$PROJ" --filter "label=com.docker.compose.service=db")" 2>/dev/null)" != "$db_started"
+check "the container holding the volume was stopped and started again" test "$(docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$EXTRA" 2>/dev/null)" != "true $extra_started" -a "$(docker inspect -f '{{.State.Running}}' "$EXTRA" 2>/dev/null)" == true
+check "all three containers of the project run" test "$(docker ps -q --filter "label=com.docker.compose.project=$PROJ" --filter status=running | wc -l)" -eq 3
+wait_pg || bad "Postgres did not come back after the restore in place"
+fingerprint > "$IT/inplace.txt" 2>&1
+if [[ "$(cat "$IT/before.txt")" == "$(cat "$IT/inplace.txt")" ]]; then ok "what was written after the backup is gone: the data matches the backup"
+else bad "the data differs after the restore in place"; echo "--- before:"; cat "$IT/before.txt"; echo "--- after:"; cat "$IT/inplace.txt"; fi
+# --no-start: they stay stopped
+if run inplace2 docker-restore.sh -c "$CONF" -p "$PROJ" -t "$TS" --no-start -y; then ok "restore in place with --no-start: exit 0"
+else bad "restore in place with --no-start failed"; show_tail inplace2; fi
+check "--no-start: nothing of the project runs" test "$(docker ps -q --filter "label=com.docker.compose.project=$PROJ" --filter status=running | wc -l)" -eq 0
+check "--no-start: the container holding the volume stays stopped" test "$(docker inspect -f '{{.State.Running}}' "$EXTRA" 2>/dev/null)" == false
+docker rm -f "$EXTRA" >/dev/null 2>&1
+docker compose -p "$PROJ" -f "$PDIR/compose.yaml" up -d >/dev/null 2>&1; wait_pg
+rm -rf "$IT/srv/"*.before-restore-*
 
 # ------------------------------------------------------------------------------
 step "Disaster: the project, its volumes and folders are gone"
