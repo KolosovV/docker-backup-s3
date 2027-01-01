@@ -143,6 +143,7 @@ SRC_BUCKET="$S3_CUR_BUCKET"
 WORK_DIR="${WORK_DIR:-/var/tmp/docker-backup}"
 umask 077
 work_dir_ready || fail "$WORK_DIR_ERR"
+[[ -z "$WORK_DIR_NOTE" ]] || log_warn "$WORK_DIR_NOTE"
 VERIFY_DIR="$(mktemp -d "${WORK_DIR}/verify.XXXXXX")" || fail "Cannot create a temporary folder in $WORK_DIR"
 
 # A backup under way: wait for it, so the check covers the copy it is making, and the two don't share

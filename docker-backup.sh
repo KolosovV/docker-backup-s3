@@ -254,6 +254,7 @@ RUN_DONE=false
 # environment (their passwords too), database dumps. Only root reads it: files 600, folders 700.
 umask 077
 work_dir_ready || { log_err "$WORK_DIR_ERR"; exit 1; }
+[[ -z "$WORK_DIR_NOTE" ]] || log_warn "$WORK_DIR_NOTE"
 mkdir -p "$BACKUP_ROOT"
 chmod 700 "$BACKUP_ROOT"
 

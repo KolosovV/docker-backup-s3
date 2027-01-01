@@ -219,6 +219,8 @@ work_dir_ready() {
         WORK_DIR_ERR="WORK_DIR $d is a symbolic link: not using it, someone could point it anywhere. Remove it, or set WORK_DIR to a folder of root's"
         return 1
     fi
+    # Its parent keeps the usual mode: last-run.json lives there
+    [[ "$d" == /var/lib/docker-backup/work ]] && mkdir -p /var/lib/docker-backup 2>/dev/null
     (umask 077; mkdir -p "$d") 2>/dev/null
     [[ -d "$d" && ! -L "$d" ]] || { WORK_DIR_ERR="Cannot create WORK_DIR $d"; return 1; }
     owner="$(stat -c %u "$d" 2>/dev/null)"
@@ -229,6 +231,28 @@ work_dir_ready() {
     chmod 700 "$d" 2>/dev/null || { WORK_DIR_ERR="Cannot chmod 700 WORK_DIR $d"; return 1; }
     return 0
 }
+
+# private_tmp <path> — this process has its own /tmp or /var/tmp (systemd's PrivateTmp) and <path> is in it.
+# The Docker daemon does not see that folder: a volume "mounted" from it is the host's folder of the same name,
+# so what the helper container writes there never reaches the script. cronie 1.8 (Arch, 12.2026) runs every cron
+# job this way.
+private_tmp() {
+    local top
+    case "$1" in
+        /var/tmp|/var/tmp/*) top=/var/tmp ;;
+        /tmp|/tmp/*)         top=/tmp ;;
+        *) return 1 ;;
+    esac
+    awk -v m="$top" '$5 == m && $4 ~ /\/systemd-private-/ { f = 1 } END { exit !f }' \
+        "${MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null
+}
+
+# Every script reads the config before this file: such a WORK_DIR is replaced here, once for all of them
+WORK_DIR_NOTE=""
+if private_tmp "${WORK_DIR:-/var/tmp/docker-backup}"; then
+    WORK_DIR_NOTE="WORK_DIR ${WORK_DIR:-/var/tmp/docker-backup} is private to this run (PrivateTmp of cron or a service), Docker does not see it: using /var/lib/docker-backup/work"
+    WORK_DIR="/var/lib/docker-backup/work"
+fi
 
 _AWS_CONFIG_READY=""
 _aws_config_init() {

@@ -41,6 +41,7 @@ for img in "${IMAGES[@]}"; do
     cid="$(docker run -d --label docker-backup-s3.skip=true --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
         --tmpfs /run --tmpfs /run/lock --network host \
         -v /var/run/docker.sock:/var/run/docker.sock -v "$SHARE:$SHARE" -e "DBT_WORK=$SHARE" \
+        -v /var/lib/docker-backup/work:/var/lib/docker-backup/work \
         -v "$TOOLS:/dbt-tools:ro" -v "$REPO:/src:ro" "$tag")"
     # Wait for systemd to finish booting (degraded is fine: some units do not start in a container)
     for _ in $(seq 1 60); do

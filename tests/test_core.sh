@@ -320,4 +320,13 @@ check "fmt_duration 59" test "$(fmt_duration 59)" == 59s
 check "fmt_duration 3725" test "$(fmt_duration 3725)" == "1h 02m 05s"
 check "s3_label secondary title" test "$(s3_label secondary title)" == "Secondary S3"
 
+
+section "WORK_DIR private to the run (PrivateTmp): Docker would not see it"
+printf '%s\n' '10 1 8:1 /var/tmp/systemd-private-ab-cronie.service-x/tmp /var/tmp rw - ext4 /dev/sda1 rw' \
+    '11 1 8:1 / / rw - ext4 /dev/sda1 rw' > "$W/mi-private"
+echo '11 1 8:1 / / rw - ext4 /dev/sda1 rw' > "$W/mi-plain"
+check "in a private /var/tmp" env MOUNTINFO="$W/mi-private" bash -c 'source "$1"; private_tmp /var/tmp/docker-backup' _ "$REPO/lib.sh"
+check "the config's WORK_DIR is replaced" env MOUNTINFO="$W/mi-private" bash -c 'WORK_DIR=/var/tmp/x; source "$1"; [[ $WORK_DIR == /var/lib/docker-backup/work && -n $WORK_DIR_NOTE ]]' _ "$REPO/lib.sh"
+check "one outside it stays" env MOUNTINFO="$W/mi-private" bash -c 'WORK_DIR=/data/x; source "$1"; [[ $WORK_DIR == /data/x && -z $WORK_DIR_NOTE ]]' _ "$REPO/lib.sh"
+check "without PrivateTmp it stays" env MOUNTINFO="$W/mi-plain" bash -c 'WORK_DIR=/var/tmp/x; source "$1"; [[ $WORK_DIR == /var/tmp/x ]]' _ "$REPO/lib.sh"
 finish

@@ -10,6 +10,13 @@ The installed version: `docker-backup-s3 version` (or the `VERSION` file).
 
 ## [Unreleased]
 
+## [2.4.3] — 2027-01-01
+
+### Fixed
+- Under cron with a `/var/tmp` of its own (`PrivateTmp`, cronie 1.8 on Arch) Docker did not see `WORK_DIR`:
+  the scheduled run found nothing under `/var/tmp` and volume archives could not be made. The scripts now notice
+  this and work in `/var/lib/docker-backup/work`.
+
 ## [2.4.2] — 2026-12-20
 
 ### Fixed
@@ -656,7 +663,8 @@ The first public release.
 - `update.sh` with a backup copy, `--rollback` and config migration (`S3_*` → `PRIMARY_S3_*`).
 - The `docker-backup` command: a menu for everything above, plus subcommands for scripts.
 
-[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.4.2...HEAD
+[Unreleased]: https://github.com/KolosovV/docker-backup-s3/compare/v2.4.3...HEAD
+[2.4.3]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.3
 [2.4.2]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.2
 [2.4.1]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.1
 [2.4.0]: https://github.com/KolosovV/docker-backup-s3/releases/tag/v2.4.0

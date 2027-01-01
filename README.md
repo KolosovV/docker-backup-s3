@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/KolosovV/docker-backup-s3/actions/workflows/ci.yml"><img src="https://github.com/KolosovV/docker-backup-s3/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.4.2-2496ED" alt="version 2.4.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.4.3-2496ED" alt="version 2.4.3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22C55E" alt="license MIT"></a>
   <img src="https://img.shields.io/badge/bash-4.4%2B-4EAA25?logo=gnubash&logoColor=white" alt="bash 4.4+">
   <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20x86__64%20%7C%20arm64-FCC624?logo=linux&logoColor=black" alt="Linux · x86_64 | arm64">
@@ -543,7 +543,7 @@ Everything else has sensible defaults.
 | `GPG_RECIPIENT_FILE` / `GPG_SECRET_KEY_FILE` | empty | public key file(s) to encrypt to / the secret key for restore ([details](#to-a-public-key-the-host-cant-read-its-own-backups)) |
 | `COLOR_OUTPUT` | `auto` | auto/on/off |
 | `LOCK_FILE` | `/var/run/docker-backup.lock` | base path for the lock; the lock itself is a `<LOCK_FILE>.d` directory with the PID inside (atomic `mkdir`) |
-| `WORK_DIR` | `/var/tmp/docker-backup` | temporary folder |
+| `WORK_DIR` | `/var/tmp/docker-backup` | temporary folder; a run with a `/var/tmp` of its own (`PrivateTmp`) uses `/var/lib/docker-backup/work` instead |
 | `LOG_FILE` | `/var/log/docker-backup.log` | log path |
 | `LAST_RUN_FILE` | `/var/lib/docker-backup/last-run.json` | the last run's result, for an external monitor |
 | `KNOWN_PROJECTS_FILE` | `/var/lib/docker-backup/known-projects` | the projects this server has backed up: only their copies age out once they are gone |

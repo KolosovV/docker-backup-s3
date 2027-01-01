@@ -11,7 +11,8 @@ export LC_ALL=C.UTF-8
 SRC="${DBT_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 T=/opt/docker-backup-s3
 IT="$(mktemp -d "${DBT_WORK:-/tmp}/dbsd.XXXXXX")"; chmod 755 "$IT"
-PROJ="sdproj"; PDIR="$IT/srv/$PROJ"
+# The project is outside $IT: cron may have a /var/tmp of its own (Arch), where DBT_WORK is not seen
+PROJ="sdproj"; SRV="/srv/dbsd-$$"; PDIR="$SRV/$PROJ"
 S3C="dbsd-s3-$$"; S3PORT=17080
 FAILS=0; PASSES=0
 ok()   { PASSES=$((PASSES + 1)); echo "  PASS $*"; }
@@ -22,7 +23,7 @@ die()  { echo "FATAL: $*"; exit 1; }
 cleanup() {
     [[ -f "$PDIR/compose.yaml" ]] && docker compose -p "$PROJ" -f "$PDIR/compose.yaml" down -v >/dev/null 2>&1
     docker rm -f "$S3C" >/dev/null 2>&1
-    rm -rf "$IT"
+    rm -rf "$IT" "$SRV"
 }
 trap cleanup EXIT
 
@@ -71,7 +72,7 @@ docker compose -p "$PROJ" -f "$PDIR/compose.yaml" exec -T app sh -c 'echo hello 
 cat >> "$T/backup.conf" <<EOF
 
 # ---- systemd test overrides ----
-SCAN_DIRS="$IT/srv"
+SCAN_DIRS="$SRV"
 BACKUP_PREFIX="sd"
 WORK_DIR="$IT/work"
 MIN_FREE_SPACE_MB=100
@@ -144,6 +145,9 @@ else
     echo "--- PAM and the account cron runs as:"
     getent passwd root; ls -l /etc/shadow; command -v authselect >/dev/null && authselect current
     cat /etc/pam.d/crond 2>/dev/null; journalctl --no-pager -n 30 -g 'pam|PAM' 2>/dev/null | tail -n 15
+fi
+if [[ "$(systemctl show -p PrivateTmp --value "$CU.service")" == yes ]]; then
+    check "cron has a /var/tmp of its own: the run moved WORK_DIR out of it" grep -q "using /var/lib/docker-backup/work" /var/log/docker-backup-cron.log
 fi
 
 step "removal"
