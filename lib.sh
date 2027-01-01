@@ -248,8 +248,10 @@ private_tmp() {
 }
 
 # Every script reads the config before this file: such a WORK_DIR is replaced here, once for all of them
+# shellcheck disable=SC2034 # read by docker-backup.sh and verify-restore.sh
 WORK_DIR_NOTE=""
 if private_tmp "${WORK_DIR:-/var/tmp/docker-backup}"; then
+    # shellcheck disable=SC2034 # the same
     WORK_DIR_NOTE="WORK_DIR ${WORK_DIR:-/var/tmp/docker-backup} is private to this run (PrivateTmp of cron or a service), Docker does not see it: using /var/lib/docker-backup/work"
     WORK_DIR="/var/lib/docker-backup/work"
 fi
